@@ -1,6 +1,6 @@
 #include <iostream>
-#include <transformers-lite/ops.hpp>
-#include <transformers-lite/tensor.hpp>
+#include <transformers-lite/core/ops.hpp>
+#include <transformers-lite/core/tensor.hpp>
 
 #include "gtest/gtest.h"
 
@@ -37,7 +37,7 @@ TEST(testTensor, matmul) {
 
     Tensor<CPU, float> out(Shape(2UL));
 
-    matmul(out, x, w);
+    out = matmul(x, w);
     // 7*1+8*2+9*3 = 50
     // 7*4+8*5+9*6 = 122
     EXPECT_EQ(out(0), 50.0F);

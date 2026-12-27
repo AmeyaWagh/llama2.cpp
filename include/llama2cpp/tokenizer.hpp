@@ -5,8 +5,10 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
-#include <transformers-lite/core/tensor.hpp>
+#include <iostream>
 #include <memory>
+#include <transformers-lite/core/tensor.hpp>
+#include <transformers-lite/core/types.hpp>
 
 // ----------------------------------------------------------------------------
 // The Byte Pair Encoding (BPE) Tokenizer that translates strings <-> tokens
@@ -189,7 +191,9 @@ class Tokenizer : public TokenizerBase {
             }
 
             // ok c+1 is not a continuation byte, so we've read in a full codepoint
-            int id = m_vocabulary.query(str_buffer);
+            // str_buffer is a fixed-size scratch buffer (sized for the worst-case merge
+            // candidate), so only the first str_len bytes are the actual codepoint here.
+            int id = m_vocabulary.query(str_buffer.substr(0, str_len));
 
             if (id != TOKEN_NOT_FOUND) {
                 // we found this codepoint in vocab, add it as a token
@@ -213,7 +217,8 @@ class Tokenizer : public TokenizerBase {
 
             for (int i = 0; i < (n_tokens - 1); i++) {
                 // check if we can merge the pair (tokens[i], tokens[i+1])
-                // sprintf(str_buffer, "%s%s", vocab[tokens[i]], vocab[tokens[i + 1]]);
+                str_buffer = m_vocabulary.getPiece(tokens[i]);
+                str_buffer += m_vocabulary.getPiece(tokens[i + 1]);
                 int id = m_vocabulary.query(str_buffer);
                 if (id != -1 && vocab_scores[id] > best_score) {
                     // this merge pair exists in vocab! record its score and position

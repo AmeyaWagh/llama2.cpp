@@ -1,5 +1,10 @@
 cmake_minimum_required (VERSION 3.16.3)
-option(BUILD_TESTS ON "Build unit tests")
+# NOTE: deliberately not named BUILD_TESTS. CMake option()/cache variables are
+# process-wide, so reusing the submodule's BUILD_TESTS name here would also
+# flip on third_party/transformers-lite-cpp's own tests subdirectory, which
+# defines its own test_tensor/test_memory targets and collides with the
+# targets defined below.
+option(LLAMA2CPP_BUILD_TESTS "Build unit tests" ON)
 project(llama2cpp
         VERSION 0.1.0
         LANGUAGES CXX 
@@ -11,7 +16,7 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON CACHE INTERNAL "")
 
-option(BUILD_EXAMPLES OFF "Build examples")
+option(BUILD_EXAMPLES "Build examples" OFF)
 
 find_package(OpenMP)
 if (OPENMP_FOUND)
@@ -50,15 +55,24 @@ target_link_libraries(run_llama PRIVATE llama2cpp_core)
 target_compile_options(run_llama PRIVATE -fsanitize=address)
 target_link_options(run_llama PRIVATE -fsanitize=address)
 
-if(BUILD_TESTS)
-    enable_testing() # TODO add gtest
-    include_directories(${gtest_SOURCE_DIR}/include ${gtest_SOURCE_DIR})
+if(LLAMA2CPP_BUILD_TESTS)
+    enable_testing()
+
+    include(FetchContent)
+    FetchContent_Declare(
+        googletest
+        GIT_REPOSITORY https://github.com/google/googletest.git
+        GIT_TAG v1.14.0
+    )
+    FetchContent_MakeAvailable(googletest)
 
     add_executable(test_tokenizer tests/test_tokenizer.cpp)
-    target_link_libraries(test_tokenizer PRIVATE llama2cpp_core gtest gtest_main)
-    add_test(test_tokenizer test_tokenizer)
+    target_compile_definitions(test_tokenizer PRIVATE
+        LLAMA2CPP_TOKENIZER_BIN="${PROJECT_SOURCE_DIR}/tokenizer.bin")
+    target_link_libraries(test_tokenizer PRIVATE llama2cpp_core GTest::gtest_main)
+    add_test(NAME test_tokenizer COMMAND test_tokenizer)
 
     add_executable(test_tensor tests/test_tensor.cpp)
-    target_link_libraries(test_tensor PRIVATE llama2cpp_core gtest gtest_main)
-    add_test(test_tensor test_tensor)
+    target_link_libraries(test_tensor PRIVATE llama2cpp_core GTest::gtest_main)
+    add_test(NAME test_tensor COMMAND test_tensor)
 endif()

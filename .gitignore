@@ -1,1 +1,11 @@
 build/
+.venv/
+.vscode/
+
+# model checkpoints / exported weights (large binaries; fetch or export locally)
+stories*.bin
+weights/
+
+# legacy Makefile binaries (run.c/runq.c build outputs)
+/run
+/runq
