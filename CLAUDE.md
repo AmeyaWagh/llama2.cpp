@@ -31,11 +31,13 @@ Build outputs:
 - `build/test_tensor`, `build/test_tokenizer` — test binaries (gtest fetched via `FetchContent`)
 
 **Run inference:**
+
+The default tokenizer path (`../tokenizer.bin`) is resolved relative to the working directory, not the binary's location, so pass `-z` explicitly when running from the repo root:
 ```bash
-./build/run_llama stories15M.bin
-./build/run_llama stories15M.bin -t 0.8 -p 0.9 -n 256 -i "Once upon a time"
-./build/run_llama stories15M.bin -m chat
-./build/run_llama stories15M.bin -m export -o /path/to/hf_dir   # export to HuggingFace safetensors + config.json
+./build/run_llama stories15M.bin -z tokenizer.bin
+./build/run_llama stories15M.bin -z tokenizer.bin -t 0.8 -p 0.9 -n 256 -i "Once upon a time"
+./build/run_llama stories15M.bin -z tokenizer.bin -m chat
+./build/run_llama stories15M.bin -z tokenizer.bin -m export -o /path/to/hf_dir   # export to HuggingFace safetensors + config.json
 ```
 
 ## Tests
@@ -48,10 +50,11 @@ cd build && ctest --output-on-failure
 ./build/test_tokenizer
 ```
 
-**Python forward-pass comparison:**
+**Python forward-pass comparison (legacy):**
 ```bash
 pytest test_all.py
 ```
+Note: `test_all.py` predates the C++ rewrite and shells out to the legacy `./run` C binary (`make run`), not `build/run_llama` — it's not currently wired up to test this repo's C++ code path.
 
 ## Code Formatting
 
