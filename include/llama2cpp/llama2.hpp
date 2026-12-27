@@ -7,12 +7,13 @@
 
 #include "sampler.hpp"
 #include "tokenizer.hpp"
-#include "transformer/tensor.hpp"
-#include "transformer/transformer.hpp"
-#include "transformer/types.hpp"
+#include <transformers-lite/core/tensor.hpp>
+#include <transformers-lite/layers/transformer.hpp>
+#include <transformers-lite/core/types.hpp>
 #include "utils.hpp"
 
 namespace llama2cpp {
+using namespace transformers_lite;
 
 long time_in_ms() {
     // return time in milliseconds, for benchmarking the model speed
@@ -78,10 +79,9 @@ class Llama2 {
 
     Llama2(const Llama2Config &config) : m_config(config), m_transformer(nullptr), m_tokenizer(nullptr), m_sampler(nullptr) {
         TransformerConfig t_config;
-        TransformerWeights<compute, value_type> weights;
-        loadModel(config.checkpoint_path, t_config, weights);
+        loadModel(config.checkpoint_path, t_config, m_weights);
 
-        m_transformer = std::make_unique<Transformer<CPU, float32_t>>(t_config, weights);
+        m_transformer = std::make_unique<Transformer<CPU, float32_t>>(t_config, m_weights);
         if (m_config.steps == 0 || m_config.steps > m_transformer->getConfig().seq_len)
             m_config.steps = m_transformer->getConfig().seq_len;  // override to ~max length
         m_tokenizer = std::make_unique<Tokenizer>(m_config.tokenizer_path, m_transformer->getConfig().vocab_size);
@@ -108,11 +108,9 @@ class Llama2 {
         int next;                      // will store the next token in the sequence
         int token = prompt_tokens[0];  // kick off with the first token in the prompt
         int pos = 0;                   // position in the sequence
-        Tensor<CPU, float32_t> logits(Shape(static_cast<size_t>(m_transformer->getConfig().vocab_size)));
         while (pos < m_config.steps) {
             // forward the transformer to get logits for the next token
-
-            m_transformer->forward(token, pos, logits);
+            auto& logits = m_transformer->forward(token, pos);
 
             // advance the state machine
             if (pos < num_prompt_tokens - 1) {
@@ -170,7 +168,6 @@ class Llama2 {
         int token;             // stores the current token to feed into the transformer
         int prev_token;
         int pos = 0;  // position in the sequence
-        Tensor<CPU, float32_t> logits(Shape(static_cast<size_t>(m_transformer->getConfig().vocab_size)));
         while (pos < m_config.steps) {
             // when it is the user's turn to contribute tokens to the dialog...
             if (user_turn) {
@@ -222,7 +219,7 @@ class Llama2 {
             }
 
             // forward the transformer to get logits for the next token
-            m_transformer->forward(token, pos, logits);
+            auto& logits = m_transformer->forward(token, pos);
             next = m_sampler->sample(logits);
             pos++;
 
@@ -240,6 +237,7 @@ class Llama2 {
 
    private:
     Llama2Config m_config;
+    TransformerWeights<compute, value_type> m_weights;
     Transformer<compute, value_type>::ptr m_transformer;
     Tokenizer::ptr m_tokenizer;
     Sampler::ptr m_sampler;

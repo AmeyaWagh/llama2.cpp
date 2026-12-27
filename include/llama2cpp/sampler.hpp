@@ -2,8 +2,8 @@
 #define LLAMA2CPP_SAMPLER_HPP
 #include <algorithm>
 #include <cstdlib>
-#include <llama2cpp/transformer/ops.hpp>
-#include <llama2cpp/transformer/types.hpp>
+#include <transformers-lite/core/ops.hpp>
+#include <transformers-lite/core/types.hpp>
 #include <memory>
 #include <string>
 
@@ -12,6 +12,7 @@
 // sampling can be done in a few ways: greedy argmax, sampling, top-p sampling
 
 namespace llama2cpp {
+using namespace transformers_lite;
 /**
  * @brief struct used when sorting probabilities during top-p sampling
  *
@@ -38,14 +39,14 @@ class Sampler {
         int next;
         if (m_temperature == 0.0f) {
             // greedy argmax sampling: take the token with the highest probability
-            next = argmax(logits);
+            next = static_cast<int>(std::max_element(logits.data(), logits.data() + logits.size()) - logits.data());
         } else {
             // apply the temperature to the logits
             for (int q = 0; q < logits.size(); q++) {
                 logits[q] /= m_temperature;
             }
             // apply softmax to the logits to get the probabilities for next token
-            softmax(logits);
+            Ops<CPU, float32_t>::softmax(logits.data(), static_cast<size_t>(logits.size()));
             // flip a (float) coin (this is our source of entropy for sampling)
             // @TODO: implement an entropy generator.
             float32_t coin = random_f32(&m_rng_state);
