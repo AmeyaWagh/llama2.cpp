@@ -39,6 +39,8 @@ target_sources(llama2cpp_core
         ${PROJECT_SOURCE_DIR}/include/${PROJECT_NAME}/sampler.hpp
         ${PROJECT_SOURCE_DIR}/include/${PROJECT_NAME}/tokenizer.hpp
         ${PROJECT_SOURCE_DIR}/include/${PROJECT_NAME}/utils.hpp
+        ${PROJECT_SOURCE_DIR}/include/${PROJECT_NAME}/hf_loader.hpp
+        ${PROJECT_SOURCE_DIR}/include/${PROJECT_NAME}/json_lite.hpp
 )
 
 target_include_directories(llama2cpp_core PUBLIC
@@ -75,4 +77,8 @@ if(LLAMA2CPP_BUILD_TESTS)
     add_executable(test_tensor tests/test_tensor.cpp)
     target_link_libraries(test_tensor PRIVATE llama2cpp_core GTest::gtest_main)
     add_test(NAME test_tensor COMMAND test_tensor)
+
+    add_executable(test_hf_loader tests/test_hf_loader.cpp)
+    target_link_libraries(test_hf_loader PRIVATE llama2cpp_core GTest::gtest_main)
+    add_test(NAME test_hf_loader COMMAND test_hf_loader)
 endif()

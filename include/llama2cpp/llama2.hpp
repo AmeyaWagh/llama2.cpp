@@ -3,13 +3,14 @@
 #include <iostream>
 #include <memory>
 #include <string>
+#include <transformers-lite/core/tensor.hpp>
+#include <transformers-lite/core/types.hpp>
+#include <transformers-lite/layers/transformer.hpp>
 #include <vector>
 
+#include "hf_loader.hpp"
 #include "sampler.hpp"
 #include "tokenizer.hpp"
-#include <transformers-lite/core/tensor.hpp>
-#include <transformers-lite/layers/transformer.hpp>
-#include <transformers-lite/core/types.hpp>
 #include "utils.hpp"
 
 namespace llama2cpp {
@@ -58,7 +59,8 @@ void read_stdin(const char *guide, char *buffer, size_t bufsize) {
  */
 struct Llama2Config {
     // default parameters
-    std::string checkpoint_path = "";  // e.g. out/model.bin
+    std::string checkpoint_path = "";       // e.g. out/model.bin, or a HF checkpoint dir if checkpoint_format == "hf"
+    std::string checkpoint_format = "bin";  // "bin" (llama2.c .bin file) or "hf" (config.json + model.safetensors dir)
     std::string tokenizer_path = "../tokenizer.bin";
     float32_t temperature = 1.0f;     // 0.0 = greedy deterministic. 1.0 = original. don't set higher
     float32_t topp = 0.9f;            // top-p in nucleus sampling. 1.0 = off. 0.9 works well, but slower
@@ -73,13 +75,17 @@ struct Llama2Config {
 class Llama2 {
    public:
     using value_type = float32_t;
-    
-    template<typename T>
+
+    template <typename T>
     using compute = CPU<T>;
 
     Llama2(const Llama2Config &config) : m_config(config), m_transformer(nullptr), m_tokenizer(nullptr), m_sampler(nullptr) {
         TransformerConfig t_config;
-        loadModel(config.checkpoint_path, t_config, m_weights);
+        if (config.checkpoint_format == "hf") {
+            loadHFModel(config.checkpoint_path, t_config, m_weights);
+        } else {
+            loadModel(config.checkpoint_path, t_config, m_weights);
+        }
 
         m_transformer = std::make_unique<Transformer<CPU, float32_t>>(t_config, m_weights);
         if (m_config.steps == 0 || m_config.steps > m_transformer->getConfig().seq_len)
@@ -110,7 +116,7 @@ class Llama2 {
         int pos = 0;                   // position in the sequence
         while (pos < m_config.steps) {
             // forward the transformer to get logits for the next token
-            auto& logits = m_transformer->forward(token, pos);
+            auto &logits = m_transformer->forward(token, pos);
 
             // advance the state machine
             if (pos < num_prompt_tokens - 1) {
@@ -219,7 +225,7 @@ class Llama2 {
             }
 
             // forward the transformer to get logits for the next token
-            auto& logits = m_transformer->forward(token, pos);
+            auto &logits = m_transformer->forward(token, pos);
             next = m_sampler->sample(logits);
             pos++;
 

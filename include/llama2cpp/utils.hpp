@@ -3,9 +3,11 @@
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <iostream>
 #include <string>
-#include <vector>
+#include <transformers-lite/core/types.hpp>
 #include <transformers-lite/layers/transformer.hpp>
+#include <vector>
 
 namespace llama2cpp {
 using namespace transformers_lite;
@@ -79,7 +81,7 @@ void loadModel(const std::string &checkpoint_path, TransformerConfig &config, Tr
 }
 
 #ifdef TRANSFORMERS_CUDA_ENABLED
-void loadModel(const std::string &checkpoint_path, TransformerConfig &config, TransformerWeights<CUDA, float32_t> &weights){
+void loadModel(const std::string &checkpoint_path, TransformerConfig &config, TransformerWeights<CUDA, float32_t> &weights) {
     //@TODO implement this
 }
 #endif
@@ -97,18 +99,30 @@ void loadModel(const std::string &checkpoint_path, TransformerConfig &config, Tr
 //   dst[h*hs + 2*p+1] = src[h*hs + hs/2 + p]    (second-half row p)
 //
 // This mirrors export.py::permute_original().
-static std::vector<float32_t> permuteQK(const float32_t *src,
-                                         size_t n_heads,
-                                         size_t head_size,
-                                         size_t dim_in) {
+static std::vector<float32_t> permuteQK(const float32_t *src, size_t n_heads, size_t head_size, size_t dim_in) {
     const size_t half = head_size / 2;
     std::vector<float32_t> dst(n_heads * head_size * dim_in);
     for (size_t h = 0; h < n_heads; ++h) {
         for (size_t p = 0; p < half; ++p) {
-            std::copy_n(src + (h * head_size + p)        * dim_in, dim_in,
-                        dst.data() + (h * head_size + 2*p)   * dim_in);
-            std::copy_n(src + (h * head_size + half + p) * dim_in, dim_in,
-                        dst.data() + (h * head_size + 2*p+1) * dim_in);
+            std::copy_n(src + (h * head_size + p) * dim_in, dim_in, dst.data() + (h * head_size + 2 * p) * dim_in);
+            std::copy_n(src + (h * head_size + half + p) * dim_in, dim_in, dst.data() + (h * head_size + 2 * p + 1) * dim_in);
+        }
+    }
+    return dst;
+}
+
+// Inverse of permuteQK: un-interleaves HuggingFace's adjacent-pair Q/K rows
+// back into llama2.c's [first_half | second_half] layout. Used when loading
+// a HuggingFace checkpoint for inference with this codebase's RoPE kernel.
+//   dst[h*hs + p]        = src[h*hs + 2*p]
+//   dst[h*hs + hs/2 + p] = src[h*hs + 2*p+1]
+static std::vector<float32_t> unpermuteQK(const float32_t *src, size_t n_heads, size_t head_size, size_t dim_in) {
+    const size_t half = head_size / 2;
+    std::vector<float32_t> dst(n_heads * head_size * dim_in);
+    for (size_t h = 0; h < n_heads; ++h) {
+        for (size_t p = 0; p < half; ++p) {
+            std::copy_n(src + (h * head_size + 2 * p) * dim_in, dim_in, dst.data() + (h * head_size + p) * dim_in);
+            std::copy_n(src + (h * head_size + 2 * p + 1) * dim_in, dim_in, dst.data() + (h * head_size + half + p) * dim_in);
         }
     }
     return dst;
@@ -125,16 +139,14 @@ static std::vector<float32_t> permuteQK(const float32_t *src,
 // Key names match the official Meta Llama 2 HuggingFace release.
 // q_proj and k_proj weights are permuted to match HF's interleaved RoPE
 // convention (see export.py::permute_original for the Python equivalent).
-void saveSafetensors(const std::string &output_path,
-                     const TransformerConfig &config,
-                     const TransformerWeights<CPU, float32_t> &weights) {
-    const size_t dim        = static_cast<size_t>(config.dim);
+void saveSafetensors(const std::string &output_path, const TransformerConfig &config, const TransformerWeights<CPU, float32_t> &weights) {
+    const size_t dim = static_cast<size_t>(config.dim);
     const size_t hidden_dim = static_cast<size_t>(config.hidden_dim);
-    const size_t n_layers   = static_cast<size_t>(config.n_layers);
-    const size_t n_heads    = static_cast<size_t>(config.n_heads);
+    const size_t n_layers = static_cast<size_t>(config.n_layers);
+    const size_t n_heads = static_cast<size_t>(config.n_heads);
     const size_t n_kv_heads = static_cast<size_t>(config.n_kv_heads);
     const size_t vocab_size = static_cast<size_t>(std::abs(config.vocab_size));
-    const size_t head_size  = dim / n_heads;
+    const size_t head_size = dim / n_heads;
 
     // owned_buf holds permuted copies of q/k weights; data ptr aliases into it.
     struct Entry {
@@ -148,17 +160,13 @@ void saveSafetensors(const std::string &output_path,
     std::vector<Entry> tensors;
     tensors.reserve(3 + n_layers * 9);
 
-    tensors.push_back({"model.embed_tokens.weight",
-                        weights.token_embedding_table.data(),
-                        weights.token_embedding_table.numBytes(),
-                        {vocab_size, dim}, {}});
+    tensors.push_back({"model.embed_tokens.weight", weights.token_embedding_table.data(), weights.token_embedding_table.numBytes(), {vocab_size, dim}, {}});
 
     for (size_t i = 0; i < n_layers; ++i) {
         const std::string pfx = "model.layers." + std::to_string(i) + ".";
 
         auto rms_att = weights.rms_att_weight.slice(i);
-        tensors.push_back({pfx + "input_layernorm.weight",
-                            rms_att.data(), rms_att.numBytes(), {dim}, {}});
+        tensors.push_back({pfx + "input_layernorm.weight", rms_att.data(), rms_att.numBytes(), {dim}, {}});
 
         // q_proj / k_proj: permute rows for HF interleaved RoPE convention.
         // matmulCPU treats W as (out_dim, in_dim):
@@ -166,55 +174,41 @@ void saveSafetensors(const std::string &output_path,
         //   wk: (n_kv_heads * head_size, dim)
         {
             auto wq_i = weights.wq.slice(i);
-            auto buf  = permuteQK(wq_i.data(), n_heads, head_size, dim);
+            auto buf = permuteQK(wq_i.data(), n_heads, head_size, dim);
             size_t nb = buf.size() * sizeof(float32_t);
-            tensors.push_back({pfx + "self_attn.q_proj.weight",
-                                nullptr, nb, {n_heads * head_size, dim}, std::move(buf)});
+            tensors.push_back({pfx + "self_attn.q_proj.weight", nullptr, nb, {n_heads * head_size, dim}, std::move(buf)});
             tensors.back().data = tensors.back().owned_buf.data();
         }
         {
-            auto wk_i   = weights.wk.slice(i);
-            auto buf    = permuteQK(wk_i.data(), n_kv_heads, head_size, dim);
-            size_t nb   = buf.size() * sizeof(float32_t);
-            tensors.push_back({pfx + "self_attn.k_proj.weight",
-                                nullptr, nb, {n_kv_heads * head_size, dim}, std::move(buf)});
+            auto wk_i = weights.wk.slice(i);
+            auto buf = permuteQK(wk_i.data(), n_kv_heads, head_size, dim);
+            size_t nb = buf.size() * sizeof(float32_t);
+            tensors.push_back({pfx + "self_attn.k_proj.weight", nullptr, nb, {n_kv_heads * head_size, dim}, std::move(buf)});
             tensors.back().data = tensors.back().owned_buf.data();
         }
 
         auto wv_i = weights.wv.slice(i);
-        tensors.push_back({pfx + "self_attn.v_proj.weight",
-                            wv_i.data(), wv_i.numBytes(), {n_kv_heads * head_size, dim}, {}});
+        tensors.push_back({pfx + "self_attn.v_proj.weight", wv_i.data(), wv_i.numBytes(), {n_kv_heads * head_size, dim}, {}});
 
         // wo: out_dim = dim, in_dim = n_heads * head_size
         auto wo_i = weights.wo.slice(i);
-        tensors.push_back({pfx + "self_attn.o_proj.weight",
-                            wo_i.data(), wo_i.numBytes(), {dim, n_heads * head_size}, {}});
+        tensors.push_back({pfx + "self_attn.o_proj.weight", wo_i.data(), wo_i.numBytes(), {dim, n_heads * head_size}, {}});
 
         auto rms_ffn = weights.rms_ffn_weight.slice(i);
-        tensors.push_back({pfx + "post_attention_layernorm.weight",
-                            rms_ffn.data(), rms_ffn.numBytes(), {dim}, {}});
+        tensors.push_back({pfx + "post_attention_layernorm.weight", rms_ffn.data(), rms_ffn.numBytes(), {dim}, {}});
 
         auto w1_i = weights.w1.slice(i);
-        tensors.push_back({pfx + "mlp.gate_proj.weight",
-                            w1_i.data(), w1_i.numBytes(), {hidden_dim, dim}, {}});
+        tensors.push_back({pfx + "mlp.gate_proj.weight", w1_i.data(), w1_i.numBytes(), {hidden_dim, dim}, {}});
 
         auto w2_i = weights.w2.slice(i);
-        tensors.push_back({pfx + "mlp.down_proj.weight",
-                            w2_i.data(), w2_i.numBytes(), {dim, hidden_dim}, {}});
+        tensors.push_back({pfx + "mlp.down_proj.weight", w2_i.data(), w2_i.numBytes(), {dim, hidden_dim}, {}});
 
         auto w3_i = weights.w3.slice(i);
-        tensors.push_back({pfx + "mlp.up_proj.weight",
-                            w3_i.data(), w3_i.numBytes(), {hidden_dim, dim}, {}});
+        tensors.push_back({pfx + "mlp.up_proj.weight", w3_i.data(), w3_i.numBytes(), {hidden_dim, dim}, {}});
     }
 
-    tensors.push_back({"model.norm.weight",
-                        weights.rms_final_weight.data(),
-                        weights.rms_final_weight.numBytes(),
-                        {dim}, {}});
-    tensors.push_back({"lm_head.weight",
-                        weights.wcls.data(),
-                        weights.wcls.numBytes(),
-                        {vocab_size, dim}, {}});
+    tensors.push_back({"model.norm.weight", weights.rms_final_weight.data(), weights.rms_final_weight.numBytes(), {dim}, {}});
+    tensors.push_back({"lm_head.weight", weights.wcls.data(), weights.wcls.numBytes(), {vocab_size, dim}, {}});
 
     // Build JSON header
     auto shape_to_json = [](const std::vector<size_t> &shape) -> std::string {
@@ -230,8 +224,8 @@ void saveSafetensors(const std::string &output_path,
     std::string header = "{\"__metadata__\":{\"format\":\"pt\"}";
     for (const auto &t : tensors) {
         size_t end = data_offset + t.num_bytes;
-        header += ",\"" + t.name + "\":{\"dtype\":\"F32\",\"shape\":" + shape_to_json(t.shape) +
-                  ",\"data_offsets\":[" + std::to_string(data_offset) + "," + std::to_string(end) + "]}";
+        header += ",\"" + t.name + "\":{\"dtype\":\"F32\",\"shape\":" + shape_to_json(t.shape) + ",\"data_offsets\":[" + std::to_string(data_offset) + "," +
+                  std::to_string(end) + "]}";
         data_offset = end;
     }
     header += "}";
@@ -281,14 +275,11 @@ void saveHFConfig(const std::string &output_path, const TransformerConfig &confi
 
 // Exports model weights and config to a HuggingFace-compatible directory.
 // Creates: {output_dir}/model.safetensors and {output_dir}/config.json
-void exportHF(const std::string &output_dir,
-              const TransformerConfig &config,
-              const TransformerWeights<CPU, float32_t> &weights) {
+void exportHF(const std::string &output_dir, const TransformerConfig &config, const TransformerWeights<CPU, float32_t> &weights) {
     std::filesystem::create_directories(output_dir);
     saveSafetensors(output_dir + "/model.safetensors", config, weights);
     saveHFConfig(output_dir + "/config.json", config);
 }
-
 
 }  // namespace llama2cpp
 #endif
