@@ -4,9 +4,33 @@
   <img src="assets/llama_cpp.jpeg" width="300" height="300" alt="Cute Llama">
 </p>
 
-This is a rewrite of [@karpathy](https://github.com/karpathy) llama2.c in c++. This includes a pure C++ transformer library with a tensor class implementation. Currently this library only support CPU but can be extended to use other hardware accelerators.
+This is a rewrite of [@karpathy](https://github.com/karpathy) llama2.c in c++. This includes a pure C++ transformer library with a tensor class implementation. Currently this library only support CPU but can be extended to use other hardware accelerators. The tensor/ops/transformer-layer building blocks live in the [transformers-lite-cpp](third_party/transformers-lite-cpp) submodule; this repo is the llama2 application layer on top of it (tokenizer, sampler, generation/chat CLI, HuggingFace export).
+
+### Clone
+
+This repo pulls in `transformers-lite-cpp` as a git submodule, so clone recursively (or init it afterwards):
+
+```bash
+git clone --recurse-submodules https://github.com/AmeyaWagh/llama2.cpp.git
+cd llama2.cpp
+# if you already cloned without --recurse-submodules:
+git submodule update --init --recursive
+```
+
+### Download the weights
+
+Grab one of karpathy's pretrained TinyStories checkpoints (`.bin` files, llama2.c format) into the repo root:
+
+```bash
+wget https://huggingface.co/karpathy/tinyllamas/resolve/main/stories15M.bin
+wget https://huggingface.co/karpathy/tinyllamas/resolve/main/stories42M.bin   # optional, bigger/better
+wget https://huggingface.co/karpathy/tinyllamas/resolve/main/stories110M.bin  # optional, bigger/better
+```
+
+`tokenizer.bin` is already checked into the repo, so no separate download is needed for these models. See [Meta's Llama 2 models](#metas-llama-2-models) below for loading Meta's own checkpoints instead.
 
 ### Build
+
 ```bash
 mkdir build
 cd build
@@ -14,9 +38,57 @@ cmake .. -DCMAKE_BUILD_TYPE=Release
 make
 ```
 
-### Running the llama2 executable
+This also builds the unit tests by default (`-DLLAMA2CPP_BUILD_TESTS=OFF` to skip them) — see [tests](#tests). Build outputs land in `build/`: `run_llama` (the CLI binary) and `libllama2cpp_core.so`.
+
+### Run inference
+
+The checkpoint's default tokenizer path is `../tokenizer.bin` (relative to wherever you run the binary from), so either run from `build/` or point `-z` at the repo-root `tokenizer.bin` explicitly:
+
+```bash
+./build/run_llama stories15M.bin -z tokenizer.bin
+./build/run_llama stories15M.bin -z tokenizer.bin -t 0.8 -p 0.9 -n 256 -i "Once upon a time"
+./build/run_llama stories15M.bin -z tokenizer.bin -m chat
 ```
-./run_llama ../stories15M.bin
+
+Run `./build/run_llama` with no checkpoint argument to see all flags (temperature, top-p, steps, seed, custom tokenizer path, etc).
+
+### Convert to HuggingFace format
+
+A llama2.c `.bin` checkpoint can be exported to a HuggingFace-compatible directory (`model.safetensors` + `config.json`), either from the CLI itself or with the more complete Python script.
+
+**From the C++ binary** (safetensors + config only):
+
+```bash
+./build/run_llama stories15M.bin -z tokenizer.bin -m export -o ./weights
+```
+
+**From Python** (also emits `tokenizer.json`, `tokenizer_config.json`, `special_tokens_map.json`, so the directory loads directly with `AutoTokenizer`/`AutoModelForCausalLM`):
+
+```bash
+pip install numpy safetensors
+python export_hf.py stories15M.bin tokenizer.bin ./weights
+```
+
+Either way, both Q/K projection weights get permuted during export — llama2.c's RoPE rotates a head's two halves against each other, while HuggingFace's `rotate_half` expects adjacent-pair rotation, so the rows have to be reordered to match.
+
+Load the result like any other HuggingFace model:
+
+```python
+from transformers import AutoModelForCausalLM, AutoTokenizer
+
+model = AutoModelForCausalLM.from_pretrained("./weights")
+tokenizer = AutoTokenizer.from_pretrained("./weights")
+```
+
+`tinystories_hf.py` runs this exact comparison for you — it loads `./weights` via `transformers` and diffs its greedy output against `build/run_llama` — handy for verifying an export is correct.
+
+### Tests
+
+```bash
+cd build && ctest --output-on-failure
+# or individually:
+./build/test_tensor
+./build/test_tokenizer
 ```
 
 ### TODO:
