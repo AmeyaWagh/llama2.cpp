@@ -86,11 +86,17 @@ class SafetensorsReader {
             std::cerr << "Couldn't open safetensors file " << path << '\n';
             std::exit(EXIT_FAILURE);
         }
+        const uint64_t file_size = std::filesystem::file_size(path);
         uint64_t header_size = 0;
         m_file.read(reinterpret_cast<char *>(&header_size), sizeof(header_size));
+        if (!m_file || header_size > file_size - sizeof(header_size)) {
+            std::cerr << "safetensors: " << path << " is truncated or not a safetensors file\n";
+            std::exit(EXIT_FAILURE);
+        }
         std::string header_json(header_size, '\0');
         m_file.read(header_json.data(), static_cast<std::streamsize>(header_size));
         m_data_start = sizeof(header_size) + header_size;
+        const uint64_t data_size = file_size - m_data_start;
 
         json::Value root = json::parse(header_json);
         for (const auto &[name, val] : root.asObject()) {
@@ -101,6 +107,13 @@ class SafetensorsReader {
             const auto &offsets = val["data_offsets"].asArray();
             info.begin = static_cast<size_t>(offsets[0].asInt());
             info.end = static_cast<size_t>(offsets[1].asInt());
+            // Catch incomplete downloads here: reading past EOF would otherwise
+            // silently leave the missing tensors zero-filled.
+            if (info.begin > info.end || info.end > data_size) {
+                std::cerr << "safetensors: " << path << " is truncated or corrupt: tensor " << name << " ends at data byte " << info.end
+                          << " but the file only has " << data_size << " (incomplete download?)\n";
+                std::exit(EXIT_FAILURE);
+            }
             m_tensors.emplace(name, std::move(info));
         }
     }
@@ -122,9 +135,20 @@ class SafetensorsReader {
         for (size_t d : info.shape) numel *= d;
         size_t nbytes = info.end - info.begin;
 
+        const size_t elem_size = info.dtype == "F32" ? 4 : 2;
+        const bool supported = info.dtype == "F32" || info.dtype == "F16" || info.dtype == "BF16";
+        if (supported && nbytes != numel * elem_size) {
+            std::cerr << "safetensors: tensor " << name << " has " << nbytes << " bytes, expected " << numel * elem_size << " from its shape\n";
+            std::exit(EXIT_FAILURE);
+        }
+
         std::vector<char> raw(nbytes);
         m_file.seekg(static_cast<std::streamoff>(m_data_start + info.begin));
         m_file.read(raw.data(), static_cast<std::streamsize>(nbytes));
+        if (!m_file) {
+            std::cerr << "safetensors: failed to read tensor " << name << '\n';
+            std::exit(EXIT_FAILURE);
+        }
 
         std::vector<float32_t> out(numel);
         if (info.dtype == "F32") {
@@ -217,8 +241,8 @@ inline void loadHFModel(const std::string &hf_dir, TransformerConfig &config, Tr
 
         writeInto(weights.rms_att_weight.slice(i), st.readF32(pfx + "input_layernorm.weight"));
 
-        // q_proj/k_proj: un-permute HF's interleaved-RoPE rows back to this
-        // codebase's [first_half | second_half] layout (see utils.hpp::unpermuteQK).
+        // q_proj/k_proj: un-permute HF's [first_half | second_half] rows back to
+        // this codebase's adjacent-pair RoPE layout (see utils.hpp::unpermuteQK).
         auto q = st.readF32(pfx + "self_attn.q_proj.weight");
         writeInto(weights.wq.slice(i), unpermuteQK(q.data(), n_heads, head_size, dim));
 

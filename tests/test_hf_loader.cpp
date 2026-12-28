@@ -136,6 +136,61 @@ TEST(HFLoader, ReadsF32F16AndBF16Tensors) {
     std::filesystem::remove(path);
 }
 
+// Pins the exact row order of the Q/K permutation. The export->load round trip
+// below can't catch a swapped permuteQK/unpermuteQK pair, since they'd still be
+// inverses of each other, but real HF checkpoints would load scrambled.
+TEST(HFLoader, PermutesQKRowsToHuggingFaceLayout) {
+    // 2 heads, head_size 8, 2 columns; row r holds {10r, 10r+1}. head_size must
+    // be > 4: at 4 the permutation is its own inverse and a swap goes unnoticed.
+    auto makeRows = [](const std::vector<int> &rows) {
+        std::vector<float32_t> out;
+        for (int r : rows) {
+            out.push_back(static_cast<float32_t>(10 * r));
+            out.push_back(static_cast<float32_t>(10 * r + 1));
+        }
+        return out;
+    };
+    const auto native = makeRows({0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15});
+    // Per head: even rows first, then odd rows (export.py::permute_original).
+    const auto hf = makeRows({0, 2, 4, 6, 1, 3, 5, 7, 8, 10, 12, 14, 9, 11, 13, 15});
+
+    EXPECT_EQ(permuteQK(native.data(), 2, 8, 2), hf);
+    EXPECT_EQ(unpermuteQK(hf.data(), 2, 8, 2), native);
+}
+
+// An incomplete download must fail loudly instead of loading as zeros.
+TEST(HFLoaderDeathTest, RejectsTruncatedOrInconsistentFiles) {
+    std::string path = (std::filesystem::temp_directory_path() / "llama2cpp_test_truncated.safetensors").string();
+    auto writeFile = [&](const std::string &header, size_t data_bytes) {
+        uint64_t header_len = header.size();
+        std::ofstream f(path, std::ios::binary | std::ios::trunc);
+        f.write(reinterpret_cast<const char *>(&header_len), sizeof(header_len));
+        f.write(header.data(), static_cast<std::streamsize>(header.size()));
+        const std::string data(data_bytes, '\0');
+        f.write(data.data(), static_cast<std::streamsize>(data.size()));
+    };
+    const std::string header = R"({"t":{"dtype":"F32","shape":[4],"data_offsets":[0,16]}})";
+    const auto fails = ::testing::ExitedWithCode(EXIT_FAILURE);
+
+    writeFile(header, 16);
+    EXPECT_EQ(hf_detail::SafetensorsReader(path).readF32("t").size(), 4u);
+
+    writeFile(header, 15);  // cut off inside the tensor data
+    EXPECT_EXIT(hf_detail::SafetensorsReader{path}, fails, "truncated");
+
+    writeFile(header, 0);
+    std::filesystem::resize_file(path, 20);  // cut off inside the header
+    EXPECT_EXIT(hf_detail::SafetensorsReader{path}, fails, "truncated");
+
+    std::filesystem::resize_file(path, 4);  // cut off inside the header length
+    EXPECT_EXIT(hf_detail::SafetensorsReader{path}, fails, "truncated");
+
+    writeFile(R"({"t":{"dtype":"F32","shape":[3],"data_offsets":[0,16]}})", 16);
+    EXPECT_EXIT(hf_detail::SafetensorsReader(path).readF32("t"), fails, "expected 12");
+
+    std::filesystem::remove(path);
+}
+
 // Regression test for the full pipeline this feature exists for: export our
 // own weights to a HF-style checkpoint dir, then load them back via
 // loadHFModel(), and verify every tensor (including the Q/K RoPE

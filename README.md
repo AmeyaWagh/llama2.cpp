@@ -27,7 +27,7 @@ wget https://huggingface.co/karpathy/tinyllamas/resolve/main/stories42M.bin   # 
 wget https://huggingface.co/karpathy/tinyllamas/resolve/main/stories110M.bin  # optional, bigger/better
 ```
 
-`tokenizer.bin` is already checked into the repo, so no separate download is needed for these models. See [Meta's Llama 2 models](#metas-llama-2-models) below for loading Meta's own checkpoints instead.
+`tokenizer.bin` is already checked into the repo, so no separate download is needed for these models. See [Run an official Llama 2 model](#run-an-official-llama-2-model) below for loading Meta's own checkpoints instead.
 
 ### Build
 
@@ -52,6 +52,39 @@ The checkpoint's default tokenizer path is `../tokenizer.bin` (relative to where
 
 Run `./build/run_llama` with no checkpoint argument to see all flags (temperature, top-p, steps, seed, custom tokenizer path, etc).
 
+### Run an official Llama 2 model
+
+With `-f hf`, `run_llama` loads a HuggingFace `LlamaForCausalLM` directory (`config.json` + `model.safetensors`) directly, with no conversion to `.bin`.
+
+1. Request access on the [Llama-2-7b-chat-hf](https://huggingface.co/meta-llama/Llama-2-7b-chat-hf) page (Meta's license has to be accepted once), then log in and download it:
+
+   ```bash
+   pip install torch transformers accelerate huggingface_hub
+   hf auth login
+   hf download meta-llama/Llama-2-7b-chat-hf --include "*.json" --include "*.safetensors" --include "tokenizer.model" --local-dir ./Llama-2-7b-chat-hf
+   ```
+
+2. The official weights are split over several `.safetensors` files, but the loader only reads a single `model.safetensors`, so merge them:
+
+   ```bash
+   python -c "
+   from transformers import AutoModelForCausalLM
+   model = AutoModelForCausalLM.from_pretrained('./Llama-2-7b-chat-hf', dtype='auto')
+   model.save_pretrained('./llama2-7b-chat', max_shard_size='100GB')
+   "
+   ```
+
+3. Run it. The `tokenizer.bin` in this repo is already the Llama 2 tokenizer:
+
+   ```bash
+   ./build/run_llama ./llama2-7b-chat -z tokenizer.bin -f hf -m chat
+   ./build/run_llama ./llama2-7b-chat -z tokenizer.bin -f hf -t 0 -n 64 -i "The capital of France is"
+   ```
+
+   For a model with a different sentencepiece vocabulary, convert its `tokenizer.model` first: `python tokenizer.py -t <dir>/tokenizer.model` writes `<dir>/tokenizer.bin`, which you then pass with `-z`.
+
+F16/BF16 weights are expanded to float32 in memory, so a 7B model needs at least 28 GB of RAM and runs slowly on a CPU. To try this without access approval, [JackFram/llama-160m](https://huggingface.co/JackFram/llama-160m) is a small ungated model that already ships as a single `model.safetensors` and uses the same tokenizer. Quantized weights are not supported.
+
 ### Convert to HuggingFace format
 
 A llama2.c `.bin` checkpoint can be exported to a HuggingFace-compatible directory (`model.safetensors` + `config.json`), either from the CLI itself or with the more complete Python script.
@@ -69,7 +102,7 @@ pip install numpy safetensors
 python export_hf.py stories15M.bin tokenizer.bin ./weights
 ```
 
-Either way, both Q/K projection weights get permuted during export — llama2.c's RoPE rotates a head's two halves against each other, while HuggingFace's `rotate_half` expects adjacent-pair rotation, so the rows have to be reordered to match.
+Either way, both Q/K projection weights get permuted during export — llama2.c's RoPE rotates adjacent pairs of rows within a head, while HuggingFace's `rotate_half` rotates a head's first half against its second half, so the rows have to be reordered to match.
 
 Load the result like any other HuggingFace model:
 
@@ -89,6 +122,7 @@ cd build && ctest --output-on-failure
 # or individually:
 ./build/test_tensor
 ./build/test_tokenizer
+./build/test_hf_loader
 ```
 
 ### TODO:

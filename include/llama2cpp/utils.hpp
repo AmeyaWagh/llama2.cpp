@@ -90,39 +90,41 @@ void loadModel(const std::string &checkpoint_path, TransformerConfig &config, Tr
 // Safetensors export
 // ---------------------------------------------------------------------------
 
-// Permutes Q or K weight rows to match HuggingFace's interleaved RoPE layout.
-//
-// llama2.c stores each head's rows as [first_half | second_half] (rotation
-// applied to the two halves separately). HuggingFace's LlamaRotaryEmbedding
-// uses adjacent pairs, so consecutive pairs must be interleaved:
-//   dst[h*hs + 2*p]   = src[h*hs + p]           (first-half row p)
-//   dst[h*hs + 2*p+1] = src[h*hs + hs/2 + p]    (second-half row p)
-//
-// This mirrors export.py::permute_original().
-static std::vector<float32_t> permuteQK(const float32_t *src, size_t n_heads, size_t head_size, size_t dim_in) {
-    const size_t half = head_size / 2;
-    std::vector<float32_t> dst(n_heads * head_size * dim_in);
-    for (size_t h = 0; h < n_heads; ++h) {
-        for (size_t p = 0; p < half; ++p) {
-            std::copy_n(src + (h * head_size + p) * dim_in, dim_in, dst.data() + (h * head_size + 2 * p) * dim_in);
-            std::copy_n(src + (h * head_size + half + p) * dim_in, dim_in, dst.data() + (h * head_size + 2 * p + 1) * dim_in);
-        }
-    }
-    return dst;
-}
-
-// Inverse of permuteQK: un-interleaves HuggingFace's adjacent-pair Q/K rows
-// back into llama2.c's [first_half | second_half] layout. Used when loading
-// a HuggingFace checkpoint for inference with this codebase's RoPE kernel.
+// Permutes Q or K weight rows from this codebase's native RoPE layout to
+// HuggingFace's layout, so that HF's `rotate_half`-based RoPE produces the
+// same attention scores as this codebase's adjacent-pair RoPE kernel
+// (ops/cpu_ops.hpp::rope, which rotates (vec[i], vec[i+1]) pairs).
 //   dst[h*hs + p]        = src[h*hs + 2*p]
 //   dst[h*hs + hs/2 + p] = src[h*hs + 2*p+1]
-static std::vector<float32_t> unpermuteQK(const float32_t *src, size_t n_heads, size_t head_size, size_t dim_in) {
+//
+// This is export.py::permute_original() — verified against it directly, and
+// against the RoPE math itself (hf_rope(permuteQK(x)) == permuteQK(native_rope(x))
+// for every position), not just assumed from the variable names.
+static std::vector<float32_t> permuteQK(const float32_t *src, size_t n_heads, size_t head_size, size_t dim_in) {
     const size_t half = head_size / 2;
     std::vector<float32_t> dst(n_heads * head_size * dim_in);
     for (size_t h = 0; h < n_heads; ++h) {
         for (size_t p = 0; p < half; ++p) {
             std::copy_n(src + (h * head_size + 2 * p) * dim_in, dim_in, dst.data() + (h * head_size + p) * dim_in);
             std::copy_n(src + (h * head_size + 2 * p + 1) * dim_in, dim_in, dst.data() + (h * head_size + half + p) * dim_in);
+        }
+    }
+    return dst;
+}
+
+// Inverse of permuteQK: un-permutes HuggingFace Q/K rows back into this
+// codebase's native adjacent-pair RoPE layout. Used when loading a
+// HuggingFace checkpoint for inference with this codebase's RoPE kernel.
+// This is export.py::permute_reverse().
+//   dst[h*hs + 2*p]   = src[h*hs + p]
+//   dst[h*hs + 2*p+1] = src[h*hs + hs/2 + p]
+static std::vector<float32_t> unpermuteQK(const float32_t *src, size_t n_heads, size_t head_size, size_t dim_in) {
+    const size_t half = head_size / 2;
+    std::vector<float32_t> dst(n_heads * head_size * dim_in);
+    for (size_t h = 0; h < n_heads; ++h) {
+        for (size_t p = 0; p < half; ++p) {
+            std::copy_n(src + (h * head_size + p) * dim_in, dim_in, dst.data() + (h * head_size + 2 * p) * dim_in);
+            std::copy_n(src + (h * head_size + half + p) * dim_in, dim_in, dst.data() + (h * head_size + 2 * p + 1) * dim_in);
         }
     }
     return dst;
