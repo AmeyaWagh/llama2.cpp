@@ -1,11 +1,13 @@
 #ifndef LLAMA2CPP_LLAMA2_HPP
 #define LLAMA2CPP_LLAMA2_HPP
+#include <algorithm>
 #include <iostream>
 #include <memory>
 #include <string>
 #include <transformers-lite/core/tensor.hpp>
 #include <transformers-lite/core/types.hpp>
 #include <transformers-lite/layers/transformer.hpp>
+#include <variant>
 #include <vector>
 
 #include "hf_loader.hpp"
@@ -42,15 +44,20 @@ void safe_printf(const std::string &piece) {
     std::cout << std::flush;
 }
 
-void read_stdin(const char *guide, char *buffer, size_t bufsize) {
+// Returns false, with an empty buffer, if there is no more input.
+bool read_stdin(const char *guide, char *buffer, size_t bufsize) {
     // read a line from stdin, up to but not including \n
     printf("%s", guide);
-    if (fgets(buffer, bufsize, stdin) != NULL) {
-        size_t len = strlen(buffer);
-        if (len > 0 && buffer[len - 1] == '\n') {
-            buffer[len - 1] = '\0';  // strip newline
-        }
+    fflush(stdout);
+    if (fgets(buffer, bufsize, stdin) == NULL) {
+        buffer[0] = '\0';
+        return false;
     }
+    size_t len = strlen(buffer);
+    if (len > 0 && buffer[len - 1] == '\n') {
+        buffer[len - 1] = '\0';  // strip newline
+    }
+    return true;
 }
 
 /**
@@ -74,14 +81,13 @@ struct Llama2Config {
  */
 class Llama2 {
    public:
-    using Model = Transformer<CPU, float32_t>;
-
-    Llama2(const Llama2Config &config) : m_config(config), m_transformer(nullptr), m_tokenizer(nullptr), m_sampler(nullptr) {
-        m_transformer = std::make_unique<Model>(config.checkpoint_format == "hf" ? loadHFModel(config.checkpoint_path) : loadModel(config.checkpoint_path));
-        if (m_config.steps == 0 || m_config.steps > m_transformer->getConfig().seq_len)
-            m_config.steps = m_transformer->getConfig().seq_len;  // override to ~max length
-        m_tokenizer = std::make_unique<Tokenizer>(m_config.tokenizer_path, m_transformer->getConfig().vocab_size);
-        m_sampler = std::make_unique<Sampler>(m_transformer->getConfig().vocab_size, m_config.temperature, m_config.topp, m_config.rng_seed);
+    Llama2(const Llama2Config &config)
+        : m_config(config),
+          m_model(config.checkpoint_format == "hf" ? loadHFModel(config.checkpoint_path) : AnyTransformer(loadModel(config.checkpoint_path))) {
+        const TransformerConfig &t_config = std::visit([](const auto &model) -> const TransformerConfig & { return model.getConfig(); }, m_model);
+        if (m_config.steps == 0 || m_config.steps > t_config.seq_len) m_config.steps = t_config.seq_len;  // override to ~max length
+        m_tokenizer = std::make_unique<Tokenizer>(m_config.tokenizer_path, t_config.vocab_size);
+        m_sampler = std::make_unique<Sampler>(t_config.vocab_size, m_config.temperature, m_config.topp, m_config.rng_seed);
     }
 
     ~Llama2() {}
@@ -99,46 +105,36 @@ class Llama2 {
             exit(EXIT_FAILURE);
         }
 
-        // start the main loop
-        long start = 0;                // used to time our code, only initialized after first iteration
-        int next;                      // will store the next token in the sequence
-        int token = prompt_tokens[0];  // kick off with the first token in the prompt
-        int pos = 0;                   // position in the sequence
-        while (pos < m_config.steps) {
-            // forward the transformer to get logits for the next token
-            auto &logits = m_transformer->forward(token, pos);
+        // echo the prompt
+        int pos = std::min(num_prompt_tokens, m_config.steps);  // position in the sequence
+        for (int i = 1; i < pos; ++i) {
+            safe_printf(m_tokenizer->decode(prompt_tokens[i - 1], prompt_tokens[i]));
+        }
 
-            // advance the state machine
-            if (pos < num_prompt_tokens - 1) {
-                // if we are still processing the input prompt, force the next prompt token
-                next = prompt_tokens[pos + 1];
-            } else {
-                // otherwise sample the next token from the logits
-                next = m_sampler->sample(logits);
-            }
-            pos++;
-
-            // data-dependent terminating condition: the BOS (=1) token delimits sequences
-            if (next == 1) {
-                break;
-            }
-
+        // process the whole prompt at once, then generate one token at a time
+        // (if the prompt has more tokens than steps, only echo it that far)
+        int token = prompt_tokens[pos - 1];
+        int next = pos < num_prompt_tokens ? prompt_tokens[pos] : forwardAndSample(prompt_tokens.data(), pos, 0);
+        const int prompt_end = pos;
+        const long start = time_in_ms();  // the timer covers generation only, not the prompt
+        // the BOS (=1) token delimits sequences
+        while (next != 1) {
             // print the token as string, decode it with the Tokenizer object
             auto piece = m_tokenizer->decode(token, next);
             safe_printf(piece);  // same as printf("%s", piece), but skips "unsafe" bytes
             token = next;
-
-            // init the timer here because the first iteration can be slower
-            if (start == 0) {
-                start = time_in_ms();
+            if (pos >= m_config.steps) {
+                break;
             }
+            next = forwardAndSample(&token, 1, pos);
+            pos++;
         }
         std::cout << std::endl;
 
-        // report achieved tok/s (pos-1 because the timer starts after first iteration)
-        if (pos > 1) {
+        // report achieved tok/s
+        if (pos > prompt_end) {
             long end = time_in_ms();
-            float64_t token_rate = (pos - 1) / static_cast<float64_t>(end - start) * 1000;
+            float64_t token_rate = (pos - prompt_end) / static_cast<float64_t>(end - start) * 1000;
             std::cout << "acheived tok/s:" << token_rate << std::endl;
         }
     }
@@ -156,7 +152,6 @@ class Llama2 {
         int num_prompt_tokens = 0;
         Shape shape = {1152};
         Tensor<CPU, int> prompt_tokens(shape);
-        int user_idx;
 
         // start the main loop
         int8_t user_turn = 1;  // user starts
@@ -184,7 +179,9 @@ class Llama2 {
                     snprintf(user_prompt, sizeof(user_prompt), "%s", cli_user_prompt.c_str());
                 } else {
                     // otherwise get user prompt from stdin
-                    read_stdin("User: ", user_prompt, sizeof(user_prompt));
+                    if (!read_stdin("User: ", user_prompt, sizeof(user_prompt))) {
+                        break;  // end of input, e.g. Ctrl+D
+                    }
                 }
                 // render user/system prompts into the Llama 2 Chat schema
                 if (pos == 0 && system_prompt[0] != '\0') {
@@ -196,30 +193,30 @@ class Llama2 {
                 }
                 // encode the rendered prompt into tokens
                 m_tokenizer->encode(rendered_prompt, 1, 0, prompt_tokens, num_prompt_tokens);
-                user_idx = 0;  // reset the user index
                 user_turn = 0;
                 std::cout << "Assistant: ";
-            }
 
-            // determine the token to pass into the transformer next
-            if (user_idx < num_prompt_tokens) {
-                // if we are still processing the input prompt, force the next prompt token
-                token = prompt_tokens[user_idx++];
+                // process the whole prompt at once, as far as it fits
+                const int num_tokens = std::min(num_prompt_tokens, m_config.steps - pos);
+                next = forwardAndSample(prompt_tokens.data(), num_tokens, pos);
+                pos += num_tokens;
+                if (num_tokens < num_prompt_tokens) {
+                    break;  // no room left for a reply
+                }
+                token = prompt_tokens[num_tokens - 1];
             } else {
                 // otherwise use the next token sampled from previous turn
                 token = next;
-            }
-            // EOS (=2) token ends the Assistant turn
-            if (token == 2) {
-                user_turn = 1;
+                next = forwardAndSample(&token, 1, pos);
+                pos++;
+                // EOS (=2) token ends the Assistant turn; what the model predicts after it is not part of the reply
+                if (token == 2) {
+                    user_turn = 1;
+                    continue;
+                }
             }
 
-            // forward the transformer to get logits for the next token
-            auto &logits = m_transformer->forward(token, pos);
-            next = m_sampler->sample(logits);
-            pos++;
-
-            if (user_idx >= num_prompt_tokens && next != 2) {
+            if (next != 2) {
                 // the Assistant is responding, so print its output
                 auto piece = m_tokenizer->decode(token, next);
                 safe_printf(piece);  // same as printf("%s", piece), but skips "unsafe" bytes
@@ -232,8 +229,17 @@ class Llama2 {
     }
 
    private:
+    // Runs the model on the next `count` tokens of the sequence, starting at position `pos`,
+    // and samples the token that follows them.
+    int forwardAndSample(int *tokens, int count, int pos) {
+        const TensorView<int> input(tokens, Shape(count));
+        auto &logits = std::visit([&](auto &model) -> Tensor<CPU, float32_t> & { return model.forward(input, pos); }, m_model);  // (count, vocab_size)
+        Tensor<CPU, float32_t> last(logits.slice(static_cast<size_t>(count - 1)));                                               // borrows the last row
+        return m_sampler->sample(last);
+    }
+
     Llama2Config m_config;
-    std::unique_ptr<Model> m_transformer;
+    AnyTransformer m_model;
     Tokenizer::ptr m_tokenizer;
     Sampler::ptr m_sampler;
 };

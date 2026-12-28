@@ -1,12 +1,23 @@
 #ifndef LLAMA2CPP_HF_LOADER_HPP
 #define LLAMA2CPP_HF_LOADER_HPP
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include <algorithm>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <sstream>
 #include <string>
+#include <transformers-lite/core/dtype.hpp>
+#include <transformers-lite/core/init.hpp>
+#include <transformers-lite/layers/transformer.hpp>
+#include <type_traits>
 #include <unordered_map>
+#include <variant>
 #include <vector>
 
 #include "json_lite.hpp"
@@ -14,15 +25,14 @@
 
 // ----------------------------------------------------------------------------
 // Loads a HuggingFace LlamaForCausalLM checkpoint directory (config.json +
-// a single-file model.safetensors) into a Transformer<CPU, float32_t>, so it can
-// run through the exact same Llama2 inference path as a native llama2.c .bin
-// checkpoint.
+// a single-file model.safetensors) into a Transformer, so it can run through
+// the exact same Llama2 inference path as a native llama2.c .bin checkpoint.
 //
 // Scope (see README for the reasoning):
 //  - single-file model.safetensors only — no model.safetensors.index.json /
 //    sharded-checkpoint support.
-//  - F32, F16, and BF16 tensor dtypes are upcast to float32 on load; no
-//    quantized (int8/int4/...) dtypes.
+//  - F32, F16, and BF16 weights stay in the type they are stored in, see
+//    loadHFModel(); no quantized (int8/int4/...) dtypes.
 //  - tokenizer is NOT loaded from the HF directory — this codebase's BPE
 //    tokenizer only understands the llama2.c tokenizer.bin format. Convert a
 //    HF tokenizer.model to tokenizer.bin offline with tokenizer.py first,
@@ -33,43 +43,6 @@ using namespace transformers_lite;
 
 namespace hf_detail {
 
-// IEEE-754 binary16 -> float32.
-inline float32_t halfToFloat(uint16_t h) {
-    uint32_t sign = static_cast<uint32_t>(h & 0x8000) << 16;
-    uint32_t exp = (h >> 10) & 0x1F;
-    uint32_t mant = h & 0x3FF;
-    uint32_t bits;
-    if (exp == 0) {
-        if (mant == 0) {
-            bits = sign;  // +-0
-        } else {
-            // subnormal half -> normal float
-            exp = 1;
-            while ((mant & 0x400) == 0) {
-                mant <<= 1;
-                --exp;
-            }
-            mant &= 0x3FF;
-            bits = sign | ((exp + 112) << 23) | (mant << 13);
-        }
-    } else if (exp == 0x1F) {
-        bits = sign | 0x7F800000 | (mant << 13);  // inf/nan
-    } else {
-        bits = sign | ((exp + 112) << 23) | (mant << 13);
-    }
-    float32_t f;
-    std::memcpy(&f, &bits, sizeof(f));
-    return f;
-}
-
-// bfloat16 -> float32: bf16 is just the top 16 bits of a float32.
-inline float32_t bf16ToFloat(uint16_t h) {
-    uint32_t bits = static_cast<uint32_t>(h) << 16;
-    float32_t f;
-    std::memcpy(&f, &bits, sizeof(f));
-    return f;
-}
-
 struct TensorInfo {
     std::string dtype;
     std::vector<size_t> shape;
@@ -77,26 +50,35 @@ struct TensorInfo {
     size_t end = 0;
 };
 
-// Reads the JSON header of a .safetensors file and exposes dtype-aware,
-// upcast-to-float32 reads of its tensors.
+// Maps a .safetensors file into memory and copies its tensors into weights.
 class SafetensorsReader {
    public:
-    explicit SafetensorsReader(const std::string &path) : m_file(path, std::ios::binary) {
-        if (!m_file) {
+    explicit SafetensorsReader(const std::string &path) {
+        const int file = open(path.c_str(), O_RDONLY);
+        struct stat info;
+        if (file < 0 || fstat(file, &info) != 0) {
             std::cerr << "Couldn't open safetensors file " << path << '\n';
             std::exit(EXIT_FAILURE);
         }
-        const uint64_t file_size = std::filesystem::file_size(path);
+        m_file_size = static_cast<size_t>(info.st_size);
         uint64_t header_size = 0;
-        m_file.read(reinterpret_cast<char *>(&header_size), sizeof(header_size));
-        if (!m_file || header_size > file_size - sizeof(header_size)) {
+        if (m_file_size >= sizeof(header_size)) {
+            void *mapping = mmap(nullptr, m_file_size, PROT_READ, MAP_PRIVATE, file, 0);
+            if (mapping == MAP_FAILED) {
+                std::cerr << "Couldn't map safetensors file " << path << '\n';
+                std::exit(EXIT_FAILURE);
+            }
+            m_file = static_cast<const char *>(mapping);
+            std::memcpy(&header_size, m_file, sizeof(header_size));
+        }
+        close(file);  // the mapping stays valid
+        if (m_file == nullptr || header_size > m_file_size - sizeof(header_size)) {
             std::cerr << "safetensors: " << path << " is truncated or not a safetensors file\n";
             std::exit(EXIT_FAILURE);
         }
-        std::string header_json(header_size, '\0');
-        m_file.read(header_json.data(), static_cast<std::streamsize>(header_size));
-        m_data_start = sizeof(header_size) + header_size;
-        const uint64_t data_size = file_size - m_data_start;
+        const std::string header_json(m_file + sizeof(header_size), header_size);
+        m_data = m_file + sizeof(header_size) + header_size;
+        const uint64_t data_size = m_file_size - sizeof(header_size) - header_size;
 
         json::Value root = json::parse(header_json);
         for (const auto &[name, val] : root.asObject()) {
@@ -118,58 +100,79 @@ class SafetensorsReader {
         }
     }
 
+    ~SafetensorsReader() { munmap(const_cast<char *>(m_file), m_file_size); }
+    SafetensorsReader(const SafetensorsReader &) = delete;
+    SafetensorsReader &operator=(const SafetensorsReader &) = delete;
+
     [[nodiscard]] bool contains(const std::string &name) const { return m_tensors.contains(name); }
 
-    [[nodiscard]] const std::vector<size_t> &shape(const std::string &name) const { return m_tensors.at(name).shape; }
+    // "F32", "F16", "BF16", or a type that load() doesn't support.
+    [[nodiscard]] const std::string &dtype(const std::string &name) const { return find(name).dtype; }
 
-    // Reads `name` and returns it as a flat row-major float32 buffer,
-    // upcasting from F32/F16/BF16 as needed.
-    std::vector<float32_t> readF32(const std::string &name) {
-        auto it = m_tensors.find(name);
-        if (it == m_tensors.end()) {
-            std::cerr << "safetensors: tensor not found: " << name << '\n';
-            std::exit(EXIT_FAILURE);
-        }
-        const TensorInfo &info = it->second;
-        size_t numel = 1;
-        for (size_t d : info.shape) numel *= d;
-        size_t nbytes = info.end - info.begin;
-
-        const size_t elem_size = info.dtype == "F32" ? 4 : 2;
-        const bool supported = info.dtype == "F32" || info.dtype == "F16" || info.dtype == "BF16";
-        if (supported && nbytes != numel * elem_size) {
-            std::cerr << "safetensors: tensor " << name << " has " << nbytes << " bytes, expected " << numel * elem_size << " from its shape\n";
-            std::exit(EXIT_FAILURE);
-        }
-
-        std::vector<char> raw(nbytes);
-        m_file.seekg(static_cast<std::streamoff>(m_data_start + info.begin));
-        m_file.read(raw.data(), static_cast<std::streamsize>(nbytes));
-        if (!m_file) {
-            std::cerr << "safetensors: failed to read tensor " << name << '\n';
-            std::exit(EXIT_FAILURE);
-        }
-
-        std::vector<float32_t> out(numel);
+    // Copies tensor `name` into `weight`, converting it if the types differ.
+    // Q and K weights need their `head_size`, to put their rows in this codebase's order.
+    template <class T>
+    void load(const std::string &name, TensorView<T> weight, size_t head_size = 0) const {
+        const TensorInfo &info = find(name);
         if (info.dtype == "F32") {
-            std::memcpy(out.data(), raw.data(), nbytes);
+            copyRows<float32_t>(name, info, weight, head_size);
         } else if (info.dtype == "F16") {
-            const auto *half = reinterpret_cast<const uint16_t *>(raw.data());
-            for (size_t i = 0; i < numel; ++i) out[i] = halfToFloat(half[i]);
+            copyRows<float16>(name, info, weight, head_size);
         } else if (info.dtype == "BF16") {
-            const auto *half = reinterpret_cast<const uint16_t *>(raw.data());
-            for (size_t i = 0; i < numel; ++i) out[i] = bf16ToFloat(half[i]);
+            copyRows<bfloat16>(name, info, weight, head_size);
         } else {
             std::cerr << "safetensors: unsupported dtype '" << info.dtype << "' for tensor " << name
                       << " (only F32/F16/BF16 are supported; quantized dtypes are not)\n";
             std::exit(EXIT_FAILURE);
         }
-        return out;
     }
 
    private:
-    std::ifstream m_file;
-    size_t m_data_start;
+    [[nodiscard]] const TensorInfo &find(const std::string &name) const {
+        const auto it = m_tensors.find(name);
+        if (it == m_tensors.end()) {
+            std::cerr << "safetensors: tensor not found: " << name << '\n';
+            std::exit(EXIT_FAILURE);
+        }
+        return it->second;
+    }
+
+    template <class Stored, class T>
+    void copyRows(const std::string &name, const TensorInfo &info, TensorView<T> &weight, size_t head_size) const {
+        const Shape shape(info.shape);
+        if (shape != weight.shape()) {
+            std::cerr << "safetensors: tensor " << name << " has shape " << shape << ", expected " << weight.shape() << '\n';
+            std::exit(EXIT_FAILURE);
+        }
+        if (info.end - info.begin != shape.numElements() * sizeof(Stored)) {
+            std::cerr << "safetensors: tensor " << name << " has " << info.end - info.begin << " bytes, expected " << shape.numElements() * sizeof(Stored)
+                      << " from its shape\n";
+            std::exit(EXIT_FAILURE);
+        }
+
+        const size_t cols = shape[shape.numDims() - 1];
+        const size_t rows = shape.numElements() / cols;
+        const char *data = m_data + info.begin;  // not necessarily aligned
+        T *out = weight.data();
+#pragma omp parallel for
+        for (size_t row = 0; row < rows; ++row) {
+            const char *src = data + (head_size == 0 ? row : hfRow(row, head_size)) * cols * sizeof(Stored);
+            T *dst = out + row * cols;
+            if constexpr (std::is_same_v<Stored, T>) {
+                std::memcpy(dst, src, cols * sizeof(T));
+            } else {
+                for (size_t col = 0; col < cols; ++col) {
+                    Stored value;
+                    std::memcpy(&value, src + col * sizeof(Stored), sizeof(Stored));
+                    dst[col] = static_cast<T>(static_cast<float32_t>(value));
+                }
+            }
+        }
+    }
+
+    const char *m_file = nullptr;
+    size_t m_file_size = 0;
+    const char *m_data = nullptr;
     std::unordered_map<std::string, TensorInfo> m_tensors;
 };
 
@@ -204,62 +207,76 @@ inline TransformerConfig loadHFConfig(const std::string &config_path) {
     return config;
 }
 
-// Loads a HuggingFace checkpoint directory (config.json + model.safetensors)
-// into a new model. Tensors are read one at a time into the model's own
-// weights, so the weights are never held in memory twice.
-inline auto loadHFModel(const std::string &hf_dir) -> Transformer<CPU, float32_t> {
-    namespace fs = std::filesystem;
+// A model in any of the types that weights are stored in. All calculate in float32.
+using AnyTransformer = std::variant<Transformer<CPU, float32_t>, Transformer<CPU, Float16Weights>, Transformer<CPU, BFloat16Weights>>;
 
-    const TransformerConfig config = loadHFConfig((fs::path(hf_dir) / "config.json").string());
-    hf_detail::SafetensorsReader st((fs::path(hf_dir) / "model.safetensors").string());
+namespace hf_detail {
 
-    const size_t dim = static_cast<size_t>(config.embed_dim);
-    const size_t n_heads = static_cast<size_t>(config.num_heads);
-    const size_t n_kv_heads = static_cast<size_t>(config.num_kv_heads);
-    const size_t head_size = dim / n_heads;
+// Where to find a weight in a HuggingFace checkpoint.
+struct WeightSource {
+    std::string name;     // in Transformer::stateDict()
+    std::string hf_name;  // in model.safetensors
+    bool permuted;        // rows are in HF's order, see hfRow()
+};
 
-    Transformer<CPU, float32_t> model(config);
-    const StateDict<float32_t> weights = model.stateDict();  // views of the model's weights
-
-    auto read = [&](const std::string &hf_name, const TensorView<float32_t> &weight) {
-        auto values = st.readF32(hf_name);
-        if (values.size() != weight.numElements()) {
-            std::cerr << "safetensors: tensor " << hf_name << " has " << values.size() << " elements, but config.json implies " << weight.numElements() << '\n';
-            std::exit(EXIT_FAILURE);
-        }
-        return values;
+inline std::vector<WeightSource> weightSources(const TransformerConfig &config, const SafetensorsReader &reader) {
+    std::vector<WeightSource> sources{
+        {"token_embedding_table.weight", "model.embed_tokens.weight", false},
+        {"rms_final.weight", "model.norm.weight", false},
+        // tie_word_embeddings: true — lm_head is absent and shares the embedding table.
+        {"output.weight", reader.contains("lm_head.weight") ? "lm_head.weight" : "model.embed_tokens.weight", false},
     };
-    auto load = [&](const std::string &name, const std::string &hf_name) {
-        TensorView<float32_t> weight = weights.at(name);
-        const auto values = read(hf_name, weight);
-        std::copy_n(values.data(), values.size(), weight.data());
-    };
-    // q_proj/k_proj: un-permute HF's [first_half | second_half] rows back to
-    // this codebase's adjacent-pair RoPE layout (see utils.hpp::unpermuteQK).
-    auto loadUnpermuted = [&](const std::string &name, const std::string &hf_name, size_t heads) {
-        TensorView<float32_t> weight = weights.at(name);
-        const auto values = unpermuteQK(read(hf_name, weight).data(), heads, head_size, dim);
-        std::copy_n(values.data(), values.size(), weight.data());
-    };
-
-    load("token_embedding_table.weight", "model.embed_tokens.weight");
     for (int i = 0; i < config.num_layers; ++i) {
         const std::string own = "layers." + std::to_string(i) + ".";
         const std::string hf = "model.layers." + std::to_string(i) + ".";
-        load(own + "attention_norm.weight", hf + "input_layernorm.weight");
-        loadUnpermuted(own + "attention.wq.weight", hf + "self_attn.q_proj.weight", n_heads);
-        loadUnpermuted(own + "attention.wk.weight", hf + "self_attn.k_proj.weight", n_kv_heads);
-        load(own + "attention.wv.weight", hf + "self_attn.v_proj.weight");
-        load(own + "attention.wo.weight", hf + "self_attn.o_proj.weight");
-        load(own + "ffn_norm.weight", hf + "post_attention_layernorm.weight");
-        load(own + "feedforward.w1.weight", hf + "mlp.gate_proj.weight");
-        load(own + "feedforward.w2.weight", hf + "mlp.down_proj.weight");
-        load(own + "feedforward.w3.weight", hf + "mlp.up_proj.weight");
+        sources.push_back({own + "attention_norm.weight", hf + "input_layernorm.weight", false});
+        sources.push_back({own + "attention.wq.weight", hf + "self_attn.q_proj.weight", true});
+        sources.push_back({own + "attention.wk.weight", hf + "self_attn.k_proj.weight", true});
+        sources.push_back({own + "attention.wv.weight", hf + "self_attn.v_proj.weight", false});
+        sources.push_back({own + "attention.wo.weight", hf + "self_attn.o_proj.weight", false});
+        sources.push_back({own + "ffn_norm.weight", hf + "post_attention_layernorm.weight", false});
+        sources.push_back({own + "feedforward.w1.weight", hf + "mlp.gate_proj.weight", false});
+        sources.push_back({own + "feedforward.w2.weight", hf + "mlp.down_proj.weight", false});
+        sources.push_back({own + "feedforward.w3.weight", hf + "mlp.up_proj.weight", false});
     }
-    load("rms_final.weight", "model.norm.weight");
-    // tie_word_embeddings: true — lm_head is absent and shares the embedding table.
-    load("output.weight", st.contains("lm_head.weight") ? "lm_head.weight" : "model.embed_tokens.weight");
+    return sources;
+}
+
+template <class DType>
+auto loadAs(const TransformerConfig &config, const SafetensorsReader &reader, const std::vector<WeightSource> &sources) -> Transformer<CPU, DType> {
+    Transformer<CPU, DType> model = [&] {
+        const SkipRandomInit skip;  // every weight is copied from the file
+        return Transformer<CPU, DType>(config);
+    }();
+    const auto weights = model.stateDict();  // views of the model's weights
+    const size_t head_size = static_cast<size_t>(config.embed_dim / config.num_heads);
+    for (const auto &source : sources) {
+        reader.load(source.hf_name, weights.at(source.name), source.permuted ? head_size : 0);
+    }
     return model;
+}
+
+}  // namespace hf_detail
+
+// Loads a HuggingFace checkpoint directory (config.json + model.safetensors)
+// into a new model, straight from the file into the model's own weights.
+//
+// The weights keep the type they are stored in, so F16 and BF16 checkpoints take
+// half the memory of F32 ones. Checkpoints that mix types are loaded as float32,
+// so that nothing is ever rounded.
+inline auto loadHFModel(const std::string &hf_dir) -> AnyTransformer {
+    namespace fs = std::filesystem;
+
+    const TransformerConfig config = loadHFConfig((fs::path(hf_dir) / "config.json").string());
+    const hf_detail::SafetensorsReader reader((fs::path(hf_dir) / "model.safetensors").string());
+    const auto sources = hf_detail::weightSources(config, reader);
+
+    const auto allStoredAs = [&](const std::string &dtype) {
+        return std::all_of(sources.begin(), sources.end(), [&](const auto &source) { return reader.dtype(source.hf_name) == dtype; });
+    };
+    if (allStoredAs("F16")) return hf_detail::loadAs<Float16Weights>(config, reader, sources);
+    if (allStoredAs("BF16")) return hf_detail::loadAs<BFloat16Weights>(config, reader, sources);
+    return hf_detail::loadAs<float32_t>(config, reader, sources);
 }
 
 }  // namespace llama2cpp
