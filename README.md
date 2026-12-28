@@ -38,7 +38,7 @@ cmake .. -DCMAKE_BUILD_TYPE=Release
 make
 ```
 
-This also builds the unit tests by default (`-DLLAMA2CPP_BUILD_TESTS=OFF` to skip them) — see [tests](#tests). Build outputs land in `build/`: `run_llama` (the CLI binary) and `libllama2cpp_core.so`.
+This also builds the unit tests by default (`-DLLAMA2CPP_BUILD_TESTS=OFF` to skip them) — see [tests](#tests). Add `-DENABLE_AVX2=ON` or `-DENABLE_AVX512=ON` if your CPU supports it, for faster inference. Build outputs land in `build/`: `run_llama` (the CLI binary) and `libllama2cpp_core.so`.
 
 ### Run inference
 
@@ -123,6 +123,7 @@ cd build && ctest --output-on-failure
 ./build/test_tensor
 ./build/test_tokenizer
 ./build/test_hf_loader
+./build/test_llama2
 ```
 
 ### TODO:
