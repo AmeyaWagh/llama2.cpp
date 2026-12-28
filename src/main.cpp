@@ -26,7 +26,7 @@ struct ConsoleArgs {
         std::cout << "Options:\n" << std::endl;
         std::cout << "  -t <float>  temperature in [0,inf], default 1.0\n" << std::endl;
         std::cout << "  -p <float>  p value in top-p (nucleus) sampling in [0,1] default 0.9\n" << std::endl;
-        std::cout << "  -s <int>    random seed, default time(NULL)\n" << std::endl;
+        std::cout << "  -s <int>    random seed, default 0 = from the clock\n" << std::endl;
         std::cout << "  -n <int>    number of steps to run for, default 256. 0 = max_seq_len\n" << std::endl;
         std::cout << "  -i <string> input prompt\n" << std::endl;
         std::cout << "  -z <string> optional path to custom tokenizer\n" << std::endl;
