@@ -4,7 +4,7 @@
   <img src="assets/llama_cpp.jpeg" width="300" height="300" alt="Cute Llama">
 </p>
 
-This is a rewrite of [@karpathy](https://github.com/karpathy) llama2.c in c++. This includes a pure C++ transformer library with a tensor class implementation. Currently this library only support CPU but can be extended to use other hardware accelerators. The tensor/ops/transformer-layer building blocks live in the [transformers-lite-cpp](third_party/transformers-lite-cpp) submodule; this repo is the llama2 application layer on top of it (tokenizer, sampler, generation/chat CLI, HuggingFace export).
+This is a rewrite of [@karpathy](https://github.com/karpathy) llama2.c in c++. This includes a pure C++ transformer library with a tensor class implementation. Currently this library only support CPU but can be extended to use other hardware accelerators. The tensor/ops/transformer-layer building blocks live in the [transformers-lite-cpp](third_party/transformers-lite-cpp) submodule; this repo is the application layer on top of it (tokenizers, sampler, generation/chat CLI, HuggingFace import and export). It runs Llama 2 and Llama 3 models.
 
 ### Clone
 
@@ -27,7 +27,7 @@ wget https://huggingface.co/karpathy/tinyllamas/resolve/main/stories42M.bin   # 
 wget https://huggingface.co/karpathy/tinyllamas/resolve/main/stories110M.bin  # optional, bigger/better
 ```
 
-`tokenizer.bin` is already checked into the repo, so no separate download is needed for these models. See [Run an official Llama 2 model](#run-an-official-llama-2-model) below for loading Meta's own checkpoints instead.
+`tokenizer.bin` is already checked into the repo, so no separate download is needed for these models. For Meta's own models, see [Llama 3](#run-a-llama-3-model) and [Llama 2](#run-an-official-llama-2-model) below.
 
 ### Build
 
@@ -65,33 +65,45 @@ From the repo root, point `-z` at `tokenizer.bin`, because the default path is `
 
 Run `./build/run_llama` with no checkpoint argument to see all flags (temperature, top-p, steps, seed, custom tokenizer path, etc).
 
-### Run an official Llama 2 model
+### Run a Llama 3 model
 
-With `-f hf`, `run_llama` loads a HuggingFace `LlamaForCausalLM` directory (`config.json` + `model.safetensors`) directly, with no conversion to `.bin`.
+With `-f hf`, `run_llama` loads a HuggingFace `LlamaForCausalLM` directory directly, with no conversion to `.bin`. The weights can be in one `model.safetensors` or split over several files.
+
+1. Download a model. Meta's own [Llama-3.2-1B-Instruct](https://huggingface.co/meta-llama/Llama-3.2-1B-Instruct) needs access approval and `hf auth login`. This copy of it doesn't (2.5 GB):
+
+   ```bash
+   pip install huggingface_hub
+   hf download unsloth/Llama-3.2-1B-Instruct --include "*.json" --include "*.jinja" --include "*.safetensors" --local-dir ./Llama-3.2-1B-Instruct
+   ```
+
+2. Run it. The tokenizer is read from the model's `tokenizer.json`, so leave out `-z`:
+
+   ```bash
+   ./build/run_llama ./Llama-3.2-1B-Instruct -f hf -m chat -n 0
+   ./build/run_llama ./Llama-3.2-1B-Instruct -f hf -t 0 -n 64 -i "The capital of France is"
+   ```
+
+   In chat mode, `-n` limits the whole conversation, 256 tokens by default. `-n 0` uses the full context. Press Ctrl+D to stop.
+
+The context is limited to 4,096 tokens, because its memory is reserved at the start. `-c 16384`, for example, allows more, up to what the model supports.
+
+Only Llama 3.2 1B has been tested so far. It gives the same logits as `transformers` up to 1e-4, and generates 22 tokens per second on a Ryzen 9 7950X with AVX-512. Llama 3, 3.1 and 3.2 3B text models use the same architecture and should work too. The vision models, quantized weights, and tool calls in chat are not supported.
+
+### Run an official Llama 2 model
 
 1. Request access on the [Llama-2-7b-chat-hf](https://huggingface.co/meta-llama/Llama-2-7b-chat-hf) page (Meta's license has to be accepted once), then log in and download it:
 
    ```bash
-   pip install torch transformers accelerate huggingface_hub
+   pip install huggingface_hub
    hf auth login
-   hf download meta-llama/Llama-2-7b-chat-hf --include "*.json" --include "*.safetensors" --include "tokenizer.model" --local-dir ./Llama-2-7b-chat-hf
+   hf download meta-llama/Llama-2-7b-chat-hf --include "*.json" --include "*.safetensors" --local-dir ./Llama-2-7b-chat-hf
    ```
 
-2. The official weights are split over several `.safetensors` files, but the loader only reads a single `model.safetensors`, so merge them:
+2. Run it. The `tokenizer.bin` in this repo is already the Llama 2 tokenizer:
 
    ```bash
-   python -c "
-   from transformers import AutoModelForCausalLM
-   model = AutoModelForCausalLM.from_pretrained('./Llama-2-7b-chat-hf', dtype='auto')
-   model.save_pretrained('./llama2-7b-chat', max_shard_size='100GB')
-   "
-   ```
-
-3. Run it. The `tokenizer.bin` in this repo is already the Llama 2 tokenizer:
-
-   ```bash
-   ./build/run_llama ./llama2-7b-chat -z tokenizer.bin -f hf -m chat
-   ./build/run_llama ./llama2-7b-chat -z tokenizer.bin -f hf -t 0 -n 64 -i "The capital of France is"
+   ./build/run_llama ./Llama-2-7b-chat-hf -z tokenizer.bin -f hf -m chat
+   ./build/run_llama ./Llama-2-7b-chat-hf -z tokenizer.bin -f hf -t 0 -n 64 -i "The capital of France is"
    ```
 
    For a model with a different sentencepiece vocabulary, convert its `tokenizer.model` first: `python tokenizer.py -t <dir>/tokenizer.model` writes `<dir>/tokenizer.bin`, which you then pass with `-z`.
@@ -145,12 +157,13 @@ ctest --test-dir build --output-on-failure
 ./build/test_tokenizer
 ./build/test_hf_loader
 ./build/test_llama2
+./build/test_llama3
+./build/test_sampler
 ```
 
 ### TODO:
 - support the quantized model.
 - Add CUDA tensor support.
-- Modularize the RoPE.
 - Package Tokenizer and Sampler into a standalone library.
 
 ## Llama2.C project description.

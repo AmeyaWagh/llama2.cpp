@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "hf_loader.hpp"
+#include "llama3_tokenizer.hpp"
 #include "sampler.hpp"
 #include "tokenizer.hpp"
 #include "utils.hpp"
@@ -34,9 +35,10 @@ void safe_printf(const std::string &piece) {
     if (piece[0] == '\0') {
         return;
     }
-    if (piece[1] == '\0') {
-        unsigned char byte_val = piece[0];
-        if (!(isprint(byte_val) || isspace(byte_val))) {
+    if (piece.size() == 1) {
+        const auto byte_val = static_cast<unsigned char>(piece[0]);
+        // bytes from 0x80 on are parts of a character that is split over several tokens, such as an emoji
+        if (byte_val < 0x80 && !(isprint(byte_val) || isspace(byte_val))) {
             return;  // bad byte, don't print it
         }
     }
@@ -44,20 +46,11 @@ void safe_printf(const std::string &piece) {
     std::cout << std::flush;
 }
 
-// Returns false, with an empty buffer, if there is no more input.
-bool read_stdin(const char *guide, char *buffer, size_t bufsize) {
-    // read a line from stdin, up to but not including \n
-    printf("%s", guide);
-    fflush(stdout);
-    if (fgets(buffer, bufsize, stdin) == NULL) {
-        buffer[0] = '\0';
-        return false;
-    }
-    size_t len = strlen(buffer);
-    if (len > 0 && buffer[len - 1] == '\n') {
-        buffer[len - 1] = '\0';  // strip newline
-    }
-    return true;
+// Reads a line from stdin. Returns false, with an empty line, if there is no more input.
+bool read_stdin(const char *guide, std::string &line) {
+    std::cout << guide << std::flush;
+    line.clear();
+    return static_cast<bool>(std::getline(std::cin, line));
 }
 
 /**
@@ -68,11 +61,12 @@ struct Llama2Config {
     // default parameters
     std::string checkpoint_path = "";       // e.g. out/model.bin, or a HF checkpoint dir if checkpoint_format == "hf"
     std::string checkpoint_format = "bin";  // "bin" (llama2.c .bin file) or "hf" (config.json + model.safetensors dir)
-    std::string tokenizer_path = "../tokenizer.bin";
-    float32_t temperature = 1.0f;     // 0.0 = greedy deterministic. 1.0 = original. don't set higher
-    float32_t topp = 0.9f;            // top-p in nucleus sampling. 1.0 = off. 0.9 works well, but slower
-    int32_t steps = 256;              // number of steps to run for
-    unsigned long long rng_seed = 0;  // seed rng with time by default
+    std::string tokenizer_path = "";        // default: the Llama 3 tokenizer in checkpoint_path, if there is one, or ../tokenizer.bin
+    float32_t temperature = 1.0f;           // 0.0 = greedy deterministic. 1.0 = original. don't set higher
+    float32_t topp = 0.9f;                  // top-p in nucleus sampling. 1.0 = off. 0.9 works well, but slower
+    int32_t steps = 256;                    // number of steps to run for
+    unsigned long long rng_seed = 0;        // seed rng with time by default
+    int32_t max_context = 4096;             // limit of the context length for HF checkpoints
 };
 
 /**
@@ -83,10 +77,16 @@ class Llama2 {
    public:
     Llama2(const Llama2Config &config)
         : m_config(config),
-          m_model(config.checkpoint_format == "hf" ? loadHFModel(config.checkpoint_path) : AnyTransformer(loadModel(config.checkpoint_path))) {
+          m_model(config.checkpoint_format == "hf" ? loadHFModel(config.checkpoint_path, config.max_context)
+                                                   : AnyTransformer(loadModel(config.checkpoint_path))) {
         const TransformerConfig &t_config = std::visit([](const auto &model) -> const TransformerConfig & { return model.getConfig(); }, m_model);
         if (m_config.steps == 0 || m_config.steps > t_config.seq_len) m_config.steps = t_config.seq_len;  // override to ~max length
-        m_tokenizer = std::make_unique<Tokenizer>(m_config.tokenizer_path, t_config.vocab_size);
+        if (config.checkpoint_format == "hf" && config.tokenizer_path.empty()) {
+            m_tokenizer = Llama3Tokenizer::tryLoad(config.checkpoint_path);
+        }
+        if (!m_tokenizer) {
+            m_tokenizer = std::make_unique<Tokenizer>(config.tokenizer_path.empty() ? "../tokenizer.bin" : config.tokenizer_path, t_config.vocab_size);
+        }
         m_sampler = std::make_unique<Sampler>(t_config.vocab_size, m_config.temperature, m_config.topp, m_config.rng_seed);
     }
 
@@ -117,8 +117,7 @@ class Llama2 {
         int next = pos < num_prompt_tokens ? prompt_tokens[pos] : forwardAndSample(prompt_tokens.data(), pos, 0);
         const int prompt_end = pos;
         const long start = time_in_ms();  // the timer covers generation only, not the prompt
-        // the BOS (=1) token delimits sequences
-        while (next != 1) {
+        while (!m_tokenizer->endsText(next)) {
             // print the token as string, decode it with the Tokenizer object
             auto piece = m_tokenizer->decode(token, next);
             safe_printf(piece);  // same as printf("%s", piece), but skips "unsafe" bytes
@@ -144,15 +143,6 @@ class Llama2 {
         // python reference and that seemed ok, but this was not thoroughly tested and
         // is not safely implemented, it's more a proof of concept atm.
 
-        // buffers for reading the system prompt and user prompt from stdin
-        // you'll notice they are soomewhat haphazardly and unsafely set atm
-        char system_prompt[512];
-        char user_prompt[512];
-        char rendered_prompt[1152];
-        int num_prompt_tokens = 0;
-        Shape shape = {1152};
-        Tensor<CPU, int> prompt_tokens(shape);
-
         // start the main loop
         int8_t user_turn = 1;  // user starts
         int next;              // will store the next token in the sequence
@@ -162,37 +152,21 @@ class Llama2 {
         while (pos < m_config.steps) {
             // when it is the user's turn to contribute tokens to the dialog...
             if (user_turn) {
-                // get the (optional) system prompt at position 0
-                if (pos == 0) {
-                    // at position 0, the user can also contribute a system prompt
-                    if (cli_system_prompt.empty()) {
-                        // system prompt was not passed in, attempt to get it from stdin
-                        read_stdin("Enter system prompt (optional): ", system_prompt, sizeof(system_prompt));
-                    } else {
-                        // system prompt was passed in, use it
-                        strcpy(system_prompt, cli_system_prompt.c_str());
-                    }
+                std::string system_prompt = cli_system_prompt;
+                std::string user_prompt = cli_user_prompt;
+                const bool first = pos == 0;
+                // the first turn can also have a system prompt
+                if (first && system_prompt.empty()) {
+                    read_stdin("Enter system prompt (optional): ", system_prompt);
                 }
-                // get the user prompt
-                if (pos == 0 && !cli_user_prompt.empty()) {
-                    // user prompt for position 0 was passed in, use it (truncated to fit, like read_stdin)
-                    snprintf(user_prompt, sizeof(user_prompt), "%s", cli_user_prompt.c_str());
-                } else {
-                    // otherwise get user prompt from stdin
-                    if (!read_stdin("User: ", user_prompt, sizeof(user_prompt))) {
+                if (!first || user_prompt.empty()) {
+                    if (!read_stdin("User: ", user_prompt)) {
                         break;  // end of input, e.g. Ctrl+D
                     }
                 }
-                // render user/system prompts into the Llama 2 Chat schema
-                if (pos == 0 && system_prompt[0] != '\0') {
-                    char system_template[] = "[INST] <<SYS>>\n%s\n<</SYS>>\n\n%s [/INST]";
-                    sprintf(rendered_prompt, system_template, system_prompt, user_prompt);
-                } else {
-                    char user_template[] = "[INST] %s [/INST]";
-                    sprintf(rendered_prompt, user_template, user_prompt);
-                }
-                // encode the rendered prompt into tokens
-                m_tokenizer->encode(rendered_prompt, 1, 0, prompt_tokens, num_prompt_tokens);
+                // encode the prompts in the model's chat format
+                std::vector<int> prompt_tokens = m_tokenizer->encodeChatTurn(system_prompt, user_prompt, first);
+                const int num_prompt_tokens = static_cast<int>(prompt_tokens.size());
                 user_turn = 0;
                 std::cout << "Assistant: ";
 
@@ -209,19 +183,19 @@ class Llama2 {
                 token = next;
                 next = forwardAndSample(&token, 1, pos);
                 pos++;
-                // EOS (=2) token ends the Assistant turn; what the model predicts after it is not part of the reply
-                if (token == 2) {
+                // what the model predicts after the end of its turn is not part of the reply
+                if (m_tokenizer->endsTurn(token)) {
                     user_turn = 1;
                     continue;
                 }
             }
 
-            if (next != 2) {
+            if (!m_tokenizer->endsTurn(next)) {
                 // the Assistant is responding, so print its output
                 auto piece = m_tokenizer->decode(token, next);
                 safe_printf(piece);  // same as printf("%s", piece), but skips "unsafe" bytes
             }
-            if (next == 2) {
+            if (m_tokenizer->endsTurn(next)) {
                 std::cout << std::endl;
             }
         }
@@ -240,7 +214,7 @@ class Llama2 {
 
     Llama2Config m_config;
     AnyTransformer m_model;
-    Tokenizer::ptr m_tokenizer;
+    std::unique_ptr<TokenizerBase> m_tokenizer;
     Sampler::ptr m_sampler;
 };
 

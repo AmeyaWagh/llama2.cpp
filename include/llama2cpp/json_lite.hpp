@@ -1,6 +1,7 @@
 #ifndef LLAMA2CPP_JSON_LITE_HPP
 #define LLAMA2CPP_JSON_LITE_HPP
 #include <cctype>
+#include <cstdint>
 #include <cstdlib>
 #include <map>
 #include <memory>
@@ -179,11 +180,7 @@ class Parser {
                         out += '\f';
                         break;
                     case 'u':
-                        // \uXXXX: not fully decoded (no surrogate-pair/UTF-8
-                        // handling) — config.json/safetensors headers we read
-                        // don't rely on it, but don't crash on it either.
-                        m_pos += 4;
-                        out += '?';
+                        appendUtf8(parseEscapedCodePoint(), out);
                         break;
                     default:
                         out += esc;
@@ -194,6 +191,39 @@ class Parser {
             }
         }
         return out;
+    }
+
+    uint32_t parseHex4() {
+        if (m_pos + 4 > m_text.size()) throw std::runtime_error("json_lite: unexpected end of input");
+        const uint32_t value = static_cast<uint32_t>(std::strtoul(m_text.substr(m_pos, 4).c_str(), nullptr, 16));
+        m_pos += 4;
+        return value;
+    }
+
+    // After "\\u". Characters above U+FFFF are written as two escapes, a surrogate pair.
+    uint32_t parseEscapedCodePoint() {
+        const uint32_t first = parseHex4();
+        if (first < 0xD800 || first >= 0xDC00 || m_text.compare(m_pos, 2, "\\u") != 0) return first;
+        m_pos += 2;
+        return 0x10000 + ((first - 0xD800) << 10) + (parseHex4() - 0xDC00);
+    }
+
+    static void appendUtf8(uint32_t c, std::string &out) {
+        if (c < 0x80) {
+            out += static_cast<char>(c);
+        } else if (c < 0x800) {
+            out += static_cast<char>(0xC0 | (c >> 6));
+            out += static_cast<char>(0x80 | (c & 0x3F));
+        } else if (c < 0x10000) {
+            out += static_cast<char>(0xE0 | (c >> 12));
+            out += static_cast<char>(0x80 | ((c >> 6) & 0x3F));
+            out += static_cast<char>(0x80 | (c & 0x3F));
+        } else {
+            out += static_cast<char>(0xF0 | (c >> 18));
+            out += static_cast<char>(0x80 | ((c >> 12) & 0x3F));
+            out += static_cast<char>(0x80 | ((c >> 6) & 0x3F));
+            out += static_cast<char>(0x80 | (c & 0x3F));
+        }
     }
 
     Value parseNumber() {

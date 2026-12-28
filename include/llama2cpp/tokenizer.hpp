@@ -7,8 +7,10 @@
 #include <fstream>
 #include <iostream>
 #include <memory>
+#include <string>
 #include <transformers-lite/core/tensor.hpp>
 #include <transformers-lite/core/types.hpp>
+#include <vector>
 
 // ----------------------------------------------------------------------------
 // The Byte Pair Encoding (BPE) Tokenizer that translates strings <-> tokens
@@ -78,9 +80,17 @@ class Vocabulary {
 class TokenizerBase {
    public:
     TokenizerBase() = default;
-    ~TokenizerBase() = default;
+    virtual ~TokenizerBase() = default;
     virtual void encode(std::string text, const int8_t bos, const int8_t eos, Tensor<CPU, int> &tokens, int &n_tokens) = 0;
     virtual auto decode(int prev_token, int token) -> std::string = 0;
+
+    // Whether generating text, or the assistant's turn in a chat, ends at this token.
+    [[nodiscard]] virtual bool endsText(int token) const = 0;
+    [[nodiscard]] virtual bool endsTurn(int token) const = 0;
+
+    // The tokens of a user's message in the format of the model's chat mode, up to where the assistant's
+    // reply starts. `system` is only used in the first turn, and may be empty.
+    virtual auto encodeChatTurn(const std::string &system, const std::string &user, bool first) -> std::vector<int> = 0;
 };
 
 /**
@@ -123,10 +133,29 @@ class Tokenizer : public TokenizerBase {
             word[len] = '\0';
             m_vocabulary.addVocab(i, word);
         }
+        if (!file) {
+            std::cerr << "tokenizer " << tokenizer_path << " has fewer tokens than the model (" << vocab_size_ << "), so it belongs to another model"
+                      << std::endl;
+            exit(EXIT_FAILURE);
+        }
         file.close();
     }
 
     ~Tokenizer() {}
+
+    // the BOS (=1) token delimits sequences, EOS (=2) ends the Assistant turn
+    [[nodiscard]] bool endsText(int token) const override { return token == 1; }
+    [[nodiscard]] bool endsTurn(int token) const override { return token == 2; }
+
+    auto encodeChatTurn(const std::string &system, const std::string &user, bool first) -> std::vector<int> override {
+        // render user/system prompts into the Llama 2 Chat schema
+        const std::string system_part = first && !system.empty() ? "<<SYS>>\n" + system + "\n<</SYS>>\n\n" : "";
+        const std::string rendered = "[INST] " + system_part + user + " [/INST]";
+        Tensor<CPU, int> tokens(Shape(rendered.length() + 3));
+        int n_tokens = 0;
+        encode(rendered, 1, 0, tokens, n_tokens);
+        return {tokens.data(), tokens.data() + n_tokens};
+    }
 
     void encode(std::string text, const int8_t bos, const int8_t eos, Tensor<CPU, int> &tokens, int &n_tokens) {
         // encode the string text (input) into an upper-bound preallocated tokens[] array

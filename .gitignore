@@ -1,5 +1,6 @@
 build/
-.venv/
+.venv*/
+venv*/
 .vscode/
 
 # model checkpoints / exported weights (large binaries; fetch or export locally)
