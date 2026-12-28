@@ -25,10 +25,16 @@ inline auto loadModel(const std::string &checkpoint_path) -> Transformer<CPU, fl
         std::cerr << "Couldn't open file " << checkpoint_path << '\n';
         std::exit(EXIT_FAILURE);
     }
-    // The header is seven int32s, in the order of TransformerConfig's fields.
-    static_assert(sizeof(TransformerConfig) == 7 * sizeof(int32_t));
-    TransformerConfig config{};
-    file.read(reinterpret_cast<char *>(&config), sizeof(TransformerConfig));
+    // The header is seven int32s, in the order of TransformerConfig's first fields.
+    int32_t header[7] = {};
+    file.read(reinterpret_cast<char *>(header), sizeof(header));
+    TransformerConfig config{.embed_dim = header[0],
+                             .hidden_dim = header[1],
+                             .num_layers = header[2],
+                             .num_heads = header[3],
+                             .num_kv_heads = header[4],
+                             .vocab_size = header[5],
+                             .seq_len = header[6]};
     // A negative vocab_size marks a checkpoint with a separate output matrix.
     const bool shared_weights = config.vocab_size > 0;
     config.vocab_size = std::abs(config.vocab_size);
@@ -215,8 +221,14 @@ inline void saveHFConfig(const std::string &output_path, const TransformerConfig
          << "  \"num_attention_heads\": " << config.num_heads << ",\n"
          << "  \"num_hidden_layers\": " << config.num_layers << ",\n"
          << "  \"num_key_value_heads\": " << config.num_kv_heads << ",\n"
-         << "  \"rms_norm_eps\": 1e-5,\n"
-         << "  \"tie_word_embeddings\": false,\n"
+         << "  \"rms_norm_eps\": " << config.norm_eps << ",\n"
+         << "  \"rope_theta\": " << config.rope.theta << ",\n";
+    if (config.rope.scaling) {
+        const RopeScaling &scaling = *config.rope.scaling;
+        file << "  \"rope_scaling\": {\"rope_type\": \"llama3\", \"factor\": " << scaling.factor << ", \"low_freq_factor\": " << scaling.low_freq_factor
+             << ", \"high_freq_factor\": " << scaling.high_freq_factor << ", \"original_max_position_embeddings\": " << scaling.original_seq_len << "},\n";
+    }
+    file << "  \"tie_word_embeddings\": false,\n"
          << "  \"torch_dtype\": \"float32\",\n"
          << "  \"vocab_size\": " << config.vocab_size << "\n"
          << "}\n";

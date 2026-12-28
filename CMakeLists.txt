@@ -41,6 +41,8 @@ target_sources(llama2cpp_core
         ${PROJECT_SOURCE_DIR}/include/${PROJECT_NAME}/utils.hpp
         ${PROJECT_SOURCE_DIR}/include/${PROJECT_NAME}/hf_loader.hpp
         ${PROJECT_SOURCE_DIR}/include/${PROJECT_NAME}/json_lite.hpp
+        ${PROJECT_SOURCE_DIR}/include/${PROJECT_NAME}/llama3_tokenizer.hpp
+        ${PROJECT_SOURCE_DIR}/include/${PROJECT_NAME}/unicode_tables.hpp
 )
 
 target_include_directories(llama2cpp_core PUBLIC
@@ -95,6 +97,10 @@ if(LLAMA2CPP_BUILD_TESTS)
     add_executable(test_sampler tests/test_sampler.cpp)
     target_link_libraries(test_sampler PRIVATE llama2cpp_core GTest::gtest_main)
     add_test(NAME test_sampler COMMAND test_sampler)
+
+    add_executable(test_llama3 tests/test_llama3.cpp)
+    target_link_libraries(test_llama3 PRIVATE llama2cpp_core GTest::gtest_main)
+    add_test(NAME test_llama3 COMMAND test_llama3)
 
     add_executable(test_llama2 tests/test_llama2.cpp)
     target_compile_definitions(test_llama2 PRIVATE

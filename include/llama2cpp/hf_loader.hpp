@@ -10,6 +10,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <map>
 #include <sstream>
 #include <string>
 #include <transformers-lite/core/dtype.hpp>
@@ -29,8 +30,7 @@
 // the exact same Llama2 inference path as a native llama2.c .bin checkpoint.
 //
 // Scope (see README for the reasoning):
-//  - single-file model.safetensors only — no model.safetensors.index.json /
-//    sharded-checkpoint support.
+//  - model.safetensors, or several files listed in model.safetensors.index.json.
 //  - F32, F16, and BF16 weights stay in the type they are stored in, see
 //    loadHFModel(); no quantized (int8/int4/...) dtypes.
 //  - tokenizer is NOT loaded from the HF directory — this codebase's BPE
@@ -189,6 +189,34 @@ inline std::string readFile(const std::string &path) {
 
 inline int64_t intOr(const json::Value &obj, const std::string &key, int64_t fallback) { return obj.contains(key) ? obj[key].asInt() : fallback; }
 
+inline double doubleOr(const json::Value &root, const std::string &key, double fallback) {
+    return root.contains(key) && !root[key].isNull() ? root[key].asDouble() : fallback;
+}
+
+// The RoPE settings are in "rope_parameters" since transformers 5, and in "rope_theta" and "rope_scaling" before.
+inline RopeConfig ropeConfig(const json::Value &root) {
+    RopeConfig rope;
+    const bool is_new = root.contains("rope_parameters") && root["rope_parameters"].isObject();
+    rope.theta = static_cast<float32_t>(doubleOr(is_new ? root["rope_parameters"] : root, "rope_theta", rope.theta));
+    const std::string key = is_new ? "rope_parameters" : "rope_scaling";
+    if (!root.contains(key) || !root[key].isObject()) return rope;
+
+    const json::Value &scaling = root[key];
+    const std::string type = scaling.contains("rope_type") ? scaling["rope_type"].asString()
+                             : scaling.contains("type")    ? scaling["type"].asString()
+                                                           : "default";
+    if (type == "llama3") {
+        rope.scaling = RopeScaling{.factor = static_cast<float32_t>(scaling["factor"].asDouble()),
+                                   .low_freq_factor = static_cast<float32_t>(scaling["low_freq_factor"].asDouble()),
+                                   .high_freq_factor = static_cast<float32_t>(scaling["high_freq_factor"].asDouble()),
+                                   .original_seq_len = static_cast<float32_t>(scaling["original_max_position_embeddings"].asDouble())};
+    } else if (type != "default") {
+        std::cerr << "config.json: unsupported rope_type '" << type << "' (only default and llama3 are supported)\n";
+        std::exit(EXIT_FAILURE);
+    }
+    return rope;
+}
+
 }  // namespace hf_detail
 
 // Reads config.json and maps HF's LlamaConfig field names onto TransformerConfig.
@@ -204,6 +232,12 @@ inline TransformerConfig loadHFConfig(const std::string &config_path) {
     config.num_kv_heads = static_cast<int32_t>(hf_detail::intOr(root, "num_key_value_heads", config.num_heads));
     config.vocab_size = static_cast<int32_t>(root["vocab_size"].asInt());
     config.seq_len = static_cast<int32_t>(hf_detail::intOr(root, "max_position_embeddings", 2048));
+    config.norm_eps = static_cast<float32_t>(hf_detail::doubleOr(root, "rms_norm_eps", 1e-5));
+    config.rope = hf_detail::ropeConfig(root);
+    if (hf_detail::intOr(root, "head_dim", config.embed_dim / config.num_heads) != config.embed_dim / config.num_heads) {
+        std::cerr << config_path << ": head_dim other than hidden_size / num_attention_heads is not supported\n";
+        std::exit(EXIT_FAILURE);
+    }
     return config;
 }
 
@@ -219,7 +253,42 @@ struct WeightSource {
     bool permuted;        // rows are in HF's order, see hfRow()
 };
 
-inline std::vector<WeightSource> weightSources(const TransformerConfig &config, const SafetensorsReader &reader) {
+// The tensors of a checkpoint, in one or several files.
+class CheckpointReader {
+   public:
+    explicit CheckpointReader(const std::filesystem::path &dir) {
+        const auto index_path = dir / "model.safetensors.index.json";
+        if (std::filesystem::exists(dir / "model.safetensors") || !std::filesystem::exists(index_path)) {
+            m_files.emplace("model.safetensors", (dir / "model.safetensors").string());
+            return;
+        }
+        const json::Value index = json::parse(readFile(index_path.string()));
+        for (const auto &[tensor, file] : index["weight_map"].asObject()) {
+            m_files.try_emplace(file.asString(), (dir / file.asString()).string());
+            m_file_of.emplace(tensor, file.asString());
+        }
+    }
+
+    [[nodiscard]] bool contains(const std::string &name) const { return m_file_of.empty() ? fileOf(name).contains(name) : m_file_of.contains(name); }
+    [[nodiscard]] const std::string &dtype(const std::string &name) const { return fileOf(name).dtype(name); }
+
+    // See SafetensorsReader::load().
+    template <class T>
+    void load(const std::string &name, TensorView<T> weight, size_t head_size = 0) const {
+        fileOf(name).load(name, weight, head_size);
+    }
+
+   private:
+    [[nodiscard]] const SafetensorsReader &fileOf(const std::string &name) const {
+        const auto it = m_file_of.find(name);
+        return it == m_file_of.end() ? m_files.begin()->second : m_files.at(it->second);
+    }
+
+    std::map<std::string, SafetensorsReader> m_files;
+    std::unordered_map<std::string, std::string> m_file_of;  // empty if there is only one file
+};
+
+inline std::vector<WeightSource> weightSources(const TransformerConfig &config, const CheckpointReader &reader) {
     std::vector<WeightSource> sources{
         {"token_embedding_table.weight", "model.embed_tokens.weight", false},
         {"rms_final.weight", "model.norm.weight", false},
@@ -243,7 +312,7 @@ inline std::vector<WeightSource> weightSources(const TransformerConfig &config, 
 }
 
 template <class DType>
-auto loadAs(const TransformerConfig &config, const SafetensorsReader &reader, const std::vector<WeightSource> &sources) -> Transformer<CPU, DType> {
+auto loadAs(const TransformerConfig &config, const CheckpointReader &reader, const std::vector<WeightSource> &sources) -> Transformer<CPU, DType> {
     Transformer<CPU, DType> model = [&] {
         const SkipRandomInit skip;  // every weight is copied from the file
         return Transformer<CPU, DType>(config);
@@ -264,11 +333,14 @@ auto loadAs(const TransformerConfig &config, const SafetensorsReader &reader, co
 // The weights keep the type they are stored in, so F16 and BF16 checkpoints take
 // half the memory of F32 ones. Checkpoints that mix types are loaded as float32,
 // so that nothing is ever rounded.
-inline auto loadHFModel(const std::string &hf_dir) -> AnyTransformer {
+//
+// The memory for the context is reserved in advance, so it is limited to max_context tokens.
+inline auto loadHFModel(const std::string &hf_dir, int max_context = 4096) -> AnyTransformer {
     namespace fs = std::filesystem;
 
-    const TransformerConfig config = loadHFConfig((fs::path(hf_dir) / "config.json").string());
-    const hf_detail::SafetensorsReader reader((fs::path(hf_dir) / "model.safetensors").string());
+    TransformerConfig config = loadHFConfig((fs::path(hf_dir) / "config.json").string());
+    config.seq_len = std::min(config.seq_len, max_context);
+    const hf_detail::CheckpointReader reader{fs::path(hf_dir)};
     const auto sources = hf_detail::weightSources(config, reader);
 
     const auto allStoredAs = [&](const std::string &dtype) {
