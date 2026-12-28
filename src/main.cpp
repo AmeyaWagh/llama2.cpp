@@ -10,14 +10,15 @@ struct ConsoleArgs {
     // default parameters
     std::string checkpoint_path = "";  // e.g. out/model.bin
     std::string tokenizer_path = "../tokenizer.bin";
-    float temperature = 1.0f;         // 0.0 = greedy deterministic. 1.0 = original. don't set higher
-    float topp = 0.9f;                // top-p in nucleus sampling. 1.0 = off. 0.9 works well, but slower
-    int steps = 256;                  // number of steps to run for
-    std::string prompt = "";          // prompt string
-    unsigned long long rng_seed = 0;  // seed rng with time by default
-    std::string mode = "generate";    // generate|chat|export
-    std::string system_prompt = "";   // the (optional) system prompt to use in chat mode
-    std::string export_dir = "";      // output directory for -m export
+    float temperature = 1.0f;               // 0.0 = greedy deterministic. 1.0 = original. don't set higher
+    float topp = 0.9f;                      // top-p in nucleus sampling. 1.0 = off. 0.9 works well, but slower
+    int steps = 256;                        // number of steps to run for
+    std::string prompt = "";                // prompt string
+    unsigned long long rng_seed = 0;        // seed rng with time by default
+    std::string mode = "generate";          // generate|chat|export
+    std::string system_prompt = "";         // the (optional) system prompt to use in chat mode
+    std::string export_dir = "";            // output directory for -m export
+    std::string checkpoint_format = "bin";  // bin|hf — bin: llama2.c <checkpoint> file; hf: HF config.json + model.safetensors dir
 
     static void error_usage() {
         std::cout << "Usage:   run <checkpoint> [options]\n" << std::endl;
@@ -32,6 +33,9 @@ struct ConsoleArgs {
         std::cout << "  -m <string> mode: generate|chat|export, default: generate\n" << std::endl;
         std::cout << "  -y <string> (optional) system prompt in chat mode\n" << std::endl;
         std::cout << "  -o <string> output directory for export mode\n" << std::endl;
+        std::cout << "  -f <string> checkpoint format: bin|hf, default: bin. With -f hf, <checkpoint> is a\n"
+                  << "              directory containing a HuggingFace config.json + model.safetensors\n"
+                  << std::endl;
         exit(EXIT_FAILURE);
     }
 
@@ -72,9 +76,15 @@ struct ConsoleArgs {
                 system_prompt = std::string(argv[i + 1]);
             } else if (argv[i][1] == 'o') {
                 export_dir = std::string(argv[i + 1]);
+            } else if (argv[i][1] == 'f') {
+                checkpoint_format = std::string(argv[i + 1]);
             } else {
                 error_usage();
             }
+        }
+        if (checkpoint_format != "bin" && checkpoint_format != "hf") {
+            std::cerr << "unknown checkpoint format: " << checkpoint_format << " (expected bin|hf)\n";
+            error_usage();
         }
     }
 };
@@ -85,6 +95,7 @@ int main(int argc, char **argv) {
 
     llama2cpp::Llama2Config config;
     config.checkpoint_path = args.checkpoint_path;
+    config.checkpoint_format = args.checkpoint_format;
     config.tokenizer_path = args.tokenizer_path;
     config.temperature = args.temperature;
     config.topp = args.topp;
@@ -105,10 +116,7 @@ int main(int argc, char **argv) {
             ConsoleArgs::error_usage();
             status = EXIT_FAILURE;
         } else {
-            llama2cpp::TransformerConfig t_config;
-            llama2cpp::TransformerWeights<llama2cpp::CPU, llama2cpp::float32_t> t_weights;
-            llama2cpp::loadModel(args.checkpoint_path, t_config, t_weights);
-            llama2cpp::exportHF(args.export_dir, t_config, t_weights);
+            llama2cpp::exportHF(args.export_dir, llama2cpp::loadModel(args.checkpoint_path));
         }
     } else {
         std::cerr << "unknown mode: " << args.mode << std::endl;

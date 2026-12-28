@@ -28,7 +28,7 @@ TEST(testTensor, creation) {
     EXPECT_EQ(shape, other_shape);
 }
 
-TEST(testTensor, matmul) {
+TEST(testTensor, linear) {
     std::vector<float> w_data = {1, 2, 3, 4, 5, 6};
     Tensor<CPU, float> w(Shape(2UL, 3UL), w_data);
 
@@ -37,7 +37,7 @@ TEST(testTensor, matmul) {
 
     Tensor<CPU, float> out(Shape(2UL));
 
-    out = matmul(x, w);
+    out = linear(x, w);
     // 7*1+8*2+9*3 = 50
     // 7*4+8*5+9*6 = 122
     EXPECT_EQ(out(0), 50.0F);

@@ -72,17 +72,15 @@ The llama2-specific application layer lives under `include/llama2cpp/`; the gene
 - **`core/types.hpp`** — `float32_t`, `float64_t` aliases
 - **`core/memory.hpp`** — raw allocation/deallocation abstraction layer for CPU/CUDA/AVX512 backends
 - **`core/tensor.hpp`** — `Tensor<COMPUTE, T>` — N-dimensional tensor with automatic stride calculation, zero-copy views/slices, and reshape. All model weights and activations are this type.
-- **`core/ops.hpp`** / **`core/ops/exprs.hpp`** — expression-template math ops: `matmul`, `rmsnorm`, `softmax`, `silu`, etc. Ops return a lazy expression object; assign into a tensor to evaluate it, e.g. `out = matmul(x, w)` (not the old eager `matmul(out, x, w)` signature). Most kernels are OpenMP-parallelized; see that repo's README for adding custom ops/backends.
-- **`layers/`** — `attention.hpp`, `feedforward.hpp`, `linear.hpp`, `transformer.hpp` (the reusable transformer block types, parameterized by compute backend).
+- **`core/ops.hpp`** / **`core/ops/exprs.hpp`** — expression-template math ops: `linear`, `matmul`, `rmsNorm`, `silu`, etc. Ops return a lazy expression object; assign into a tensor to evaluate it, e.g. `out = linear(x, w)` for weights stored as `(out_features, in_features)` (`matmul(a, b)` is a true `a @ b`, as in PyTorch). Kernels are OpenMP-parallelized and chosen at compile time: configure with `-DENABLE_AVX2=ON` or `-DENABLE_AVX512=ON` for SIMD versions; see that repo's README for adding custom ops/backends.
+- **`layers/`** — `attention.hpp`, `feedforward.hpp`, `linear.hpp`, `transformer.hpp` (the reusable transformer block types, parameterized by device; layers own their weights and expose views of them by name through `stateDict()`).
 
 ### Inference layer (`include/llama2cpp/`)
 
 - **`tokenizer.hpp`** — BPE tokenizer. Loads `.bin` vocab files. Encodes strings → token IDs; decodes token IDs → string pieces. The merge loop builds each candidate pair by concatenating `Vocabulary::getPiece(...)` for the two token ids before querying the vocab — don't compare against the raw fixed-size `str_buffer` scratch string directly, since it's padded to the worst-case merge-candidate length and only `str_buffer.substr(0, str_len)` (or a fresh assignment, as the merge loop does) holds the real candidate.
 - **`sampler.hpp`** — Token sampling: greedy (temperature=0), multinomial, top-p (nucleus). XORshift PRNG for reproducibility.
-- **`llama2.hpp`** — `Llama2` top-level class; wraps a `Transformer<CPU, float32_t>` (from `transformers-lite/layers/transformer.hpp`) plus `Tokenizer`/`Sampler`; `generate` mode (free text) and `chat` mode (dialogue); manages the full token generation loop.
-  - `TransformerConfig` — hyperparameters (dim, hidden_dim, n_layers, n_heads, n_kv_heads, vocab_size, seq_len)
-  - `TransformerWeights` — all model parameters as tensors, loaded from binary checkpoint
-- **`utils.hpp`** — `loadModel` (reads a `.bin` checkpoint into `TransformerConfig`/`TransformerWeights`); `exportHF`/`saveSafetensors`/`saveHFConfig` (writes a HuggingFace-compatible `model.safetensors` + `config.json`, permuting Q/K rows for HF's interleaved RoPE convention).
+- **`llama2.hpp`** — `Llama2` top-level class; wraps a `Transformer<CPU, float32_t>` (from `transformers-lite/layers/transformer.hpp`, with its hyperparameters in `TransformerConfig`) plus `Tokenizer`/`Sampler`; `generate` mode (free text) and `chat` mode (dialogue); manages the full token generation loop.
+- **`utils.hpp`** — `loadModel` (reads a `.bin` checkpoint into a new `Transformer`, straight into the model's own weights so they are never in memory twice); `exportHF`/`saveSafetensors`/`saveHFConfig` (writes a HuggingFace-compatible `model.safetensors` + `config.json`, permuting Q/K rows for HF's interleaved RoPE convention).
 
 ### Entry point
 
@@ -90,7 +88,7 @@ The llama2-specific application layer lives under `include/llama2cpp/`; the gene
 
 ### Inference flow
 
-1. Load checkpoint → `TransformerWeights` tensors
+1. Load checkpoint → `Transformer` with its weights filled in
 2. Load tokenizer `.bin` → vocab + merge rules
 3. Encode prompt → token IDs
 4. Per-step loop: embed → N × (Attention + FFN + residuals) → RMSNorm → linear classifier → sample next token → decode → print
