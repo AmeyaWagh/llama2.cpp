@@ -26,7 +26,7 @@ make runomp    # OpenMP
 ```
 
 Build outputs:
-- `build/run_llama` — inference binary (compiled with `-fsanitize=address`)
+- `build/run_llama` — inference binary (Debug builds use `-fsanitize=address`; Release builds don't, because it makes the kernels much slower)
 - `build/libllama2cpp_core.so` — shared library (header-only sources; links the submodule's `transformers_lite` interface library)
 - `build/test_tensor`, `build/test_tokenizer` — test binaries (gtest fetched via `FetchContent`)
 

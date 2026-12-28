@@ -54,15 +54,16 @@ add_executable(
     run_llama src/main.cpp
 )
 target_link_libraries(run_llama PRIVATE llama2cpp_core)
-target_compile_options(run_llama PRIVATE -fsanitize=address)
-target_link_options(run_llama PRIVATE -fsanitize=address)
+# AddressSanitizer keeps the compiler from vectorizing the kernels, so only use it in Debug builds.
+target_compile_options(run_llama PRIVATE $<$<CONFIG:Debug>:-fsanitize=address>)
+target_link_options(run_llama PRIVATE $<$<CONFIG:Debug>:-fsanitize=address>)
 if(ENABLE_AVX512 AND CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
     # GCC with ASan and AVX-512 crashes on misaligned 64-byte struct copies. The
     # submodule works around it for its own targets only; do the same here.
     include(CheckCXXCompilerFlag)
     check_cxx_compiler_flag("-mmove-max=256 -mstore-max=256" HAS_MOVE_MAX)
     if(HAS_MOVE_MAX)
-        target_compile_options(run_llama PRIVATE -mmove-max=256 -mstore-max=256)
+        target_compile_options(run_llama PRIVATE $<$<CONFIG:Debug>:-mmove-max=256> $<$<CONFIG:Debug>:-mstore-max=256>)
     endif()
 endif()
 
@@ -90,4 +91,12 @@ if(LLAMA2CPP_BUILD_TESTS)
     add_executable(test_hf_loader tests/test_hf_loader.cpp)
     target_link_libraries(test_hf_loader PRIVATE llama2cpp_core GTest::gtest_main)
     add_test(NAME test_hf_loader COMMAND test_hf_loader)
+
+    add_executable(test_llama2 tests/test_llama2.cpp)
+    target_compile_definitions(test_llama2 PRIVATE
+        LLAMA2CPP_TOKENIZER_BIN="${PROJECT_SOURCE_DIR}/tokenizer.bin")
+    target_link_libraries(test_llama2 PRIVATE llama2cpp_core GTest::gtest_main)
+    add_test(NAME test_llama2 COMMAND test_llama2)
+    # The test model is tiny, so many threads only slow it down.
+    set_tests_properties(test_llama2 PROPERTIES ENVIRONMENT "OMP_NUM_THREADS=4")
 endif()
