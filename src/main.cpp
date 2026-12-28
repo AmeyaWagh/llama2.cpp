@@ -116,10 +116,7 @@ int main(int argc, char **argv) {
             ConsoleArgs::error_usage();
             status = EXIT_FAILURE;
         } else {
-            llama2cpp::TransformerConfig t_config;
-            llama2cpp::TransformerWeights<llama2cpp::CPU, llama2cpp::float32_t> t_weights;
-            llama2cpp::loadModel(args.checkpoint_path, t_config, t_weights);
-            llama2cpp::exportHF(args.export_dir, t_config, t_weights);
+            llama2cpp::exportHF(args.export_dir, llama2cpp::loadModel(args.checkpoint_path));
         }
     } else {
         std::cerr << "unknown mode: " << args.mode << std::endl;

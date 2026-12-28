@@ -5,7 +5,8 @@
 #include <llama2cpp/hf_loader.hpp>
 #include <llama2cpp/json_lite.hpp>
 #include <llama2cpp/utils.hpp>
-#include <random>
+#include <string>
+#include <transformers-lite/core/init.hpp>
 
 #include "gtest/gtest.h"
 
@@ -13,53 +14,16 @@ using namespace llama2cpp;
 
 namespace {
 
-TransformerWeights<CPU, float32_t> makeRandomWeights(const TransformerConfig &cfg, unsigned seed) {
-    std::mt19937 rng(seed);
-    std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
-    auto fill = [&](auto &tensor) {
-        for (size_t i = 0; i < tensor.numElements(); ++i) tensor.data()[i] = dist(rng);
-    };
-
-    const size_t dim = static_cast<size_t>(cfg.dim);
-    const size_t hidden_dim = static_cast<size_t>(cfg.hidden_dim);
-    const size_t n_layers = static_cast<size_t>(cfg.n_layers);
-    const size_t n_heads = static_cast<size_t>(cfg.n_heads);
-    const size_t n_kv_heads = static_cast<size_t>(cfg.n_kv_heads);
-    const size_t head_size = dim / n_heads;
-    const size_t vocab_size = static_cast<size_t>(cfg.vocab_size);
-
-    TransformerWeights<CPU, float32_t> w;
-    w.token_embedding_table.reShape(Shape(vocab_size, dim));
-    fill(w.token_embedding_table);
-    w.rms_att_weight.reShape(Shape(n_layers, dim));
-    fill(w.rms_att_weight);
-    w.rms_ffn_weight.reShape(Shape(n_layers, dim));
-    fill(w.rms_ffn_weight);
-    w.wq.reShape(Shape(n_layers, dim, n_heads * head_size));
-    fill(w.wq);
-    w.wk.reShape(Shape(n_layers, dim, n_kv_heads * head_size));
-    fill(w.wk);
-    w.wv.reShape(Shape(n_layers, dim, n_kv_heads * head_size));
-    fill(w.wv);
-    w.wo.reShape(Shape(n_layers, n_heads * head_size, dim));
-    fill(w.wo);
-    w.w1.reShape(Shape(n_layers, hidden_dim, dim));
-    fill(w.w1);
-    w.w2.reShape(Shape(n_layers, dim, hidden_dim));
-    fill(w.w2);
-    w.w3.reShape(Shape(n_layers, hidden_dim, dim));
-    fill(w.w3);
-    w.rms_final_weight.reShape(Shape(dim));
-    fill(w.rms_final_weight);
-    w.wcls.reShape(Shape(vocab_size, dim));
-    fill(w.wcls);
-    return w;
+// Weights are random, from the library's own initialization.
+Transformer<CPU, float32_t> makeRandomModel(const TransformerConfig &cfg, unsigned seed) {
+    manualSeed(seed);
+    return Transformer<CPU, float32_t>(cfg);
 }
 
-void expectAllEqual(const Tensor<CPU, float32_t> &a, const Tensor<CPU, float32_t> &b) {
-    ASSERT_EQ(a.numElements(), b.numElements());
+void expectAllEqual(const TensorView<float32_t> &a, const TensorView<float32_t> &b, const std::string &name) {
+    ASSERT_EQ(a.shape(), b.shape()) << name;
     for (size_t i = 0; i < a.numElements(); ++i) {
-        EXPECT_FLOAT_EQ(a.data()[i], b.data()[i]) << "mismatch at index " << i;
+        ASSERT_EQ(a.data()[i], b.data()[i]) << name << " differs at index " << i;
     }
 }
 
@@ -84,11 +48,11 @@ TEST(HFLoader, LoadsConfigJsonFields) {
           << R"( "num_hidden_layers": 6, "num_attention_heads": 6, "num_key_value_heads": 3,)" << R"( "vocab_size": 32000, "max_position_embeddings": 256})";
     }
     TransformerConfig cfg = loadHFConfig(path);
-    EXPECT_EQ(cfg.dim, 288);
+    EXPECT_EQ(cfg.embed_dim, 288);
     EXPECT_EQ(cfg.hidden_dim, 768);
-    EXPECT_EQ(cfg.n_layers, 6);
-    EXPECT_EQ(cfg.n_heads, 6);
-    EXPECT_EQ(cfg.n_kv_heads, 3);  // GQA: present and different from n_heads
+    EXPECT_EQ(cfg.num_layers, 6);
+    EXPECT_EQ(cfg.num_heads, 6);
+    EXPECT_EQ(cfg.num_kv_heads, 3);  // GQA: present and different from n_heads
     EXPECT_EQ(cfg.vocab_size, 32000);
     EXPECT_EQ(cfg.seq_len, 256);
     std::filesystem::remove(path);
@@ -101,8 +65,8 @@ TEST(HFLoader, DefaultsNumKeyValueHeadsToNumHeadsWhenAbsent) {
         f << R"({"hidden_size": 64, "intermediate_size": 128, "num_hidden_layers": 2,)" << R"( "num_attention_heads": 4, "vocab_size": 100})";
     }
     TransformerConfig cfg = loadHFConfig(path);
-    EXPECT_EQ(cfg.n_kv_heads, 4);  // falls back to n_heads => plain MHA
-    EXPECT_EQ(cfg.seq_len, 2048);  // falls back to the documented default
+    EXPECT_EQ(cfg.num_kv_heads, 4);  // falls back to n_heads => plain MHA
+    EXPECT_EQ(cfg.seq_len, 2048);    // falls back to the documented default
     std::filesystem::remove(path);
 }
 
@@ -196,63 +160,40 @@ TEST(HFLoaderDeathTest, RejectsTruncatedOrInconsistentFiles) {
 // loadHFModel(), and verify every tensor (including the Q/K RoPE
 // permutation round trip) comes back bit-identical.
 TEST(HFLoader, RoundTripsExportedWeightsExactly) {
-    TransformerConfig cfg{};
-    cfg.dim = 8;
-    cfg.hidden_dim = 16;
-    cfg.n_layers = 2;
-    cfg.n_heads = 2;
-    cfg.n_kv_heads = 2;
-    cfg.vocab_size = 10;
-    cfg.seq_len = 32;
-    auto weights = makeRandomWeights(cfg, /*seed=*/42);
+    for (int num_kv_heads : {2, 1}) {  // plain multi-head and grouped-query attention
+        const TransformerConfig cfg{
+            .embed_dim = 16, .hidden_dim = 24, .num_layers = 2, .num_heads = 2, .num_kv_heads = num_kv_heads, .vocab_size = 10, .seq_len = 32};
+        const auto model = makeRandomModel(cfg, /*seed=*/42);
 
-    std::string dir = (std::filesystem::temp_directory_path() / "llama2cpp_hf_loader_roundtrip").string();
-    std::filesystem::remove_all(dir);
-    exportHF(dir, cfg, weights);
+        std::string dir = (std::filesystem::temp_directory_path() / "llama2cpp_hf_loader_roundtrip").string();
+        std::filesystem::remove_all(dir);
+        exportHF(dir, model);
+        const auto loaded = loadHFModel(dir);
 
-    TransformerConfig loaded_cfg{};
-    TransformerWeights<CPU, float32_t> loaded;
-    loadHFModel(dir, loaded_cfg, loaded);
+        EXPECT_EQ(loaded.getConfig().embed_dim, cfg.embed_dim);
+        EXPECT_EQ(loaded.getConfig().hidden_dim, cfg.hidden_dim);
+        EXPECT_EQ(loaded.getConfig().num_layers, cfg.num_layers);
+        EXPECT_EQ(loaded.getConfig().num_heads, cfg.num_heads);
+        EXPECT_EQ(loaded.getConfig().num_kv_heads, cfg.num_kv_heads);
+        EXPECT_EQ(loaded.getConfig().vocab_size, cfg.vocab_size);
 
-    EXPECT_EQ(loaded_cfg.dim, cfg.dim);
-    EXPECT_EQ(loaded_cfg.hidden_dim, cfg.hidden_dim);
-    EXPECT_EQ(loaded_cfg.n_layers, cfg.n_layers);
-    EXPECT_EQ(loaded_cfg.n_heads, cfg.n_heads);
-    EXPECT_EQ(loaded_cfg.n_kv_heads, cfg.n_kv_heads);
-    EXPECT_EQ(loaded_cfg.vocab_size, cfg.vocab_size);
+        const auto expected = model.stateDict();
+        const auto actual = loaded.stateDict();
+        for (const auto &[name, weight] : expected) expectAllEqual(actual.at(name), weight, name);
 
-    expectAllEqual(loaded.token_embedding_table, weights.token_embedding_table);
-    expectAllEqual(loaded.rms_att_weight, weights.rms_att_weight);
-    expectAllEqual(loaded.rms_ffn_weight, weights.rms_ffn_weight);
-    expectAllEqual(loaded.wq, weights.wq);  // round-trips through permuteQK/unpermuteQK
-    expectAllEqual(loaded.wk, weights.wk);
-    expectAllEqual(loaded.wv, weights.wv);
-    expectAllEqual(loaded.wo, weights.wo);
-    expectAllEqual(loaded.w1, weights.w1);
-    expectAllEqual(loaded.w2, weights.w2);
-    expectAllEqual(loaded.w3, weights.w3);
-    expectAllEqual(loaded.rms_final_weight, weights.rms_final_weight);
-    expectAllEqual(loaded.wcls, weights.wcls);
-
-    std::filesystem::remove_all(dir);
+        std::filesystem::remove_all(dir);
+    }
 }
 
 // lm_head.weight is absent from the checkpoint when tie_word_embeddings is
 // true; loadHFModel() must fall back to the embedding table for wcls.
 TEST(HFLoader, FallsBackToEmbeddingTableWhenLmHeadIsAbsent) {
-    TransformerConfig cfg{};
-    cfg.dim = 4;
-    cfg.hidden_dim = 8;
-    cfg.n_layers = 1;
-    cfg.n_heads = 2;
-    cfg.n_kv_heads = 2;
-    cfg.vocab_size = 5;
-    cfg.seq_len = 16;
-    auto weights = makeRandomWeights(cfg, /*seed=*/7);
+    const TransformerConfig cfg{.embed_dim = 4, .hidden_dim = 8, .num_layers = 1, .num_heads = 2, .num_kv_heads = 2, .vocab_size = 5, .seq_len = 16};
+    const auto model = makeRandomModel(cfg, /*seed=*/7);
 
     std::string dir = (std::filesystem::temp_directory_path() / "llama2cpp_hf_loader_tied").string();
     std::filesystem::remove_all(dir);
-    exportHF(dir, cfg, weights);
+    exportHF(dir, model);
 
     // Strip the lm_head.weight tensor out of the exported safetensors file,
     // simulating tie_word_embeddings: true.
@@ -308,11 +249,9 @@ TEST(HFLoader, FallsBackToEmbeddingTableWhenLmHeadIsAbsent) {
         out.write(data.data(), static_cast<std::streamsize>(data.size()));
     }
 
-    TransformerConfig loaded_cfg{};
-    TransformerWeights<CPU, float32_t> loaded;
-    loadHFModel(dir, loaded_cfg, loaded);
+    const auto loaded = loadHFModel(dir);
 
-    expectAllEqual(loaded.wcls, weights.token_embedding_table);
+    expectAllEqual(loaded.stateDict().at("output.weight"), model.stateDict().at("token_embedding_table.weight"), "output.weight");
 
     std::filesystem::remove_all(dir);
 }

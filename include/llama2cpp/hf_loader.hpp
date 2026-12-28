@@ -14,9 +14,9 @@
 
 // ----------------------------------------------------------------------------
 // Loads a HuggingFace LlamaForCausalLM checkpoint directory (config.json +
-// a single-file model.safetensors) into this codebase's TransformerConfig /
-// TransformerWeights<CPU, float32_t>, so it can run through the exact same
-// Transformer/Llama2 inference path as a native llama2.c .bin checkpoint.
+// a single-file model.safetensors) into a Transformer<CPU, float32_t>, so it can
+// run through the exact same Llama2 inference path as a native llama2.c .bin
+// checkpoint.
 //
 // Scope (see README for the reasoning):
 //  - single-file model.safetensors only — no model.safetensors.index.json /
@@ -193,80 +193,73 @@ inline TransformerConfig loadHFConfig(const std::string &config_path) {
     json::Value root = json::parse(hf_detail::readFile(config_path));
 
     TransformerConfig config{};
-    config.dim = static_cast<int32_t>(root["hidden_size"].asInt());
+    config.embed_dim = static_cast<int32_t>(root["hidden_size"].asInt());
     config.hidden_dim = static_cast<int32_t>(root["intermediate_size"].asInt());
-    config.n_layers = static_cast<int32_t>(root["num_hidden_layers"].asInt());
-    config.n_heads = static_cast<int32_t>(root["num_attention_heads"].asInt());
+    config.num_layers = static_cast<int32_t>(root["num_hidden_layers"].asInt());
+    config.num_heads = static_cast<int32_t>(root["num_attention_heads"].asInt());
     // num_key_value_heads is absent for plain multi-head attention (MQA/GQA weren't used).
-    config.n_kv_heads = static_cast<int32_t>(hf_detail::intOr(root, "num_key_value_heads", config.n_heads));
+    config.num_kv_heads = static_cast<int32_t>(hf_detail::intOr(root, "num_key_value_heads", config.num_heads));
     config.vocab_size = static_cast<int32_t>(root["vocab_size"].asInt());
     config.seq_len = static_cast<int32_t>(hf_detail::intOr(root, "max_position_embeddings", 2048));
     return config;
 }
 
 // Loads a HuggingFace checkpoint directory (config.json + model.safetensors)
-// into `config`/`weights`, ready to hand to Transformer(config, weights) —
-// the same TransformerWeights type loadModel() populates from a .bin file.
-inline void loadHFModel(const std::string &hf_dir, TransformerConfig &config, TransformerWeights<CPU, float32_t> &weights) {
+// into a new model. Tensors are read one at a time into the model's own
+// weights, so the weights are never held in memory twice.
+inline auto loadHFModel(const std::string &hf_dir) -> Transformer<CPU, float32_t> {
     namespace fs = std::filesystem;
 
-    config = loadHFConfig((fs::path(hf_dir) / "config.json").string());
+    const TransformerConfig config = loadHFConfig((fs::path(hf_dir) / "config.json").string());
     hf_detail::SafetensorsReader st((fs::path(hf_dir) / "model.safetensors").string());
 
-    const size_t dim = static_cast<size_t>(config.dim);
-    const size_t n_heads = static_cast<size_t>(config.n_heads);
-    const size_t n_kv_heads = static_cast<size_t>(config.n_kv_heads);
+    const size_t dim = static_cast<size_t>(config.embed_dim);
+    const size_t n_heads = static_cast<size_t>(config.num_heads);
+    const size_t n_kv_heads = static_cast<size_t>(config.num_kv_heads);
     const size_t head_size = dim / n_heads;
-    const size_t hidden_dim = static_cast<size_t>(config.hidden_dim);
-    const size_t vocab_size = static_cast<size_t>(config.vocab_size);
-    const size_t n_layers = static_cast<size_t>(config.n_layers);
 
-    auto writeInto = [](TensorView<float32_t> dst, const std::vector<float32_t> &src) { std::copy_n(src.data(), src.size(), dst.data()); };
+    Transformer<CPU, float32_t> model(config);
+    const StateDict<float32_t> weights = model.stateDict();  // views of the model's weights
 
-    weights.token_embedding_table.reShape(Shape(vocab_size, dim));
-    writeInto(weights.token_embedding_table, st.readF32("model.embed_tokens.weight"));
+    auto read = [&](const std::string &hf_name, const TensorView<float32_t> &weight) {
+        auto values = st.readF32(hf_name);
+        if (values.size() != weight.numElements()) {
+            std::cerr << "safetensors: tensor " << hf_name << " has " << values.size() << " elements, but config.json implies " << weight.numElements() << '\n';
+            std::exit(EXIT_FAILURE);
+        }
+        return values;
+    };
+    auto load = [&](const std::string &name, const std::string &hf_name) {
+        TensorView<float32_t> weight = weights.at(name);
+        const auto values = read(hf_name, weight);
+        std::copy_n(values.data(), values.size(), weight.data());
+    };
+    // q_proj/k_proj: un-permute HF's [first_half | second_half] rows back to
+    // this codebase's adjacent-pair RoPE layout (see utils.hpp::unpermuteQK).
+    auto loadUnpermuted = [&](const std::string &name, const std::string &hf_name, size_t heads) {
+        TensorView<float32_t> weight = weights.at(name);
+        const auto values = unpermuteQK(read(hf_name, weight).data(), heads, head_size, dim);
+        std::copy_n(values.data(), values.size(), weight.data());
+    };
 
-    weights.rms_att_weight.reShape(Shape(n_layers, dim));
-    weights.rms_ffn_weight.reShape(Shape(n_layers, dim));
-    weights.wq.reShape(Shape(n_layers, dim, n_heads * head_size));
-    weights.wk.reShape(Shape(n_layers, dim, n_kv_heads * head_size));
-    weights.wv.reShape(Shape(n_layers, dim, n_kv_heads * head_size));
-    weights.wo.reShape(Shape(n_layers, n_heads * head_size, dim));
-    weights.w1.reShape(Shape(n_layers, hidden_dim, dim));
-    weights.w2.reShape(Shape(n_layers, dim, hidden_dim));
-    weights.w3.reShape(Shape(n_layers, hidden_dim, dim));
-
-    for (size_t i = 0; i < n_layers; ++i) {
-        const std::string pfx = "model.layers." + std::to_string(i) + ".";
-
-        writeInto(weights.rms_att_weight.slice(i), st.readF32(pfx + "input_layernorm.weight"));
-
-        // q_proj/k_proj: un-permute HF's [first_half | second_half] rows back to
-        // this codebase's adjacent-pair RoPE layout (see utils.hpp::unpermuteQK).
-        auto q = st.readF32(pfx + "self_attn.q_proj.weight");
-        writeInto(weights.wq.slice(i), unpermuteQK(q.data(), n_heads, head_size, dim));
-
-        auto k = st.readF32(pfx + "self_attn.k_proj.weight");
-        writeInto(weights.wk.slice(i), unpermuteQK(k.data(), n_kv_heads, head_size, dim));
-
-        writeInto(weights.wv.slice(i), st.readF32(pfx + "self_attn.v_proj.weight"));
-        writeInto(weights.wo.slice(i), st.readF32(pfx + "self_attn.o_proj.weight"));
-        writeInto(weights.rms_ffn_weight.slice(i), st.readF32(pfx + "post_attention_layernorm.weight"));
-        writeInto(weights.w1.slice(i), st.readF32(pfx + "mlp.gate_proj.weight"));
-        writeInto(weights.w2.slice(i), st.readF32(pfx + "mlp.down_proj.weight"));
-        writeInto(weights.w3.slice(i), st.readF32(pfx + "mlp.up_proj.weight"));
+    load("token_embedding_table.weight", "model.embed_tokens.weight");
+    for (int i = 0; i < config.num_layers; ++i) {
+        const std::string own = "layers." + std::to_string(i) + ".";
+        const std::string hf = "model.layers." + std::to_string(i) + ".";
+        load(own + "attention_norm.weight", hf + "input_layernorm.weight");
+        loadUnpermuted(own + "attention.wq.weight", hf + "self_attn.q_proj.weight", n_heads);
+        loadUnpermuted(own + "attention.wk.weight", hf + "self_attn.k_proj.weight", n_kv_heads);
+        load(own + "attention.wv.weight", hf + "self_attn.v_proj.weight");
+        load(own + "attention.wo.weight", hf + "self_attn.o_proj.weight");
+        load(own + "ffn_norm.weight", hf + "post_attention_layernorm.weight");
+        load(own + "feedforward.w1.weight", hf + "mlp.gate_proj.weight");
+        load(own + "feedforward.w2.weight", hf + "mlp.down_proj.weight");
+        load(own + "feedforward.w3.weight", hf + "mlp.up_proj.weight");
     }
-
-    weights.rms_final_weight.reShape(Shape(dim));
-    writeInto(weights.rms_final_weight, st.readF32("model.norm.weight"));
-
-    weights.wcls.reShape(Shape(vocab_size, dim));
-    if (st.contains("lm_head.weight")) {
-        writeInto(weights.wcls, st.readF32("lm_head.weight"));
-    } else {
-        // tie_word_embeddings: true — lm_head shares the embedding table.
-        weights.wcls.copyFrom(weights.token_embedding_table.data(), weights.wcls.numElements());
-    }
+    load("rms_final.weight", "model.norm.weight");
+    // tie_word_embeddings: true — lm_head is absent and shares the embedding table.
+    load("output.weight", st.contains("lm_head.weight") ? "lm_head.weight" : "model.embed_tokens.weight");
+    return model;
 }
 
 }  // namespace llama2cpp

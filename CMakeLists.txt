@@ -56,6 +56,15 @@ add_executable(
 target_link_libraries(run_llama PRIVATE llama2cpp_core)
 target_compile_options(run_llama PRIVATE -fsanitize=address)
 target_link_options(run_llama PRIVATE -fsanitize=address)
+if(ENABLE_AVX512 AND CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+    # GCC with ASan and AVX-512 crashes on misaligned 64-byte struct copies. The
+    # submodule works around it for its own targets only; do the same here.
+    include(CheckCXXCompilerFlag)
+    check_cxx_compiler_flag("-mmove-max=256 -mstore-max=256" HAS_MOVE_MAX)
+    if(HAS_MOVE_MAX)
+        target_compile_options(run_llama PRIVATE -mmove-max=256 -mstore-max=256)
+    endif()
+endif()
 
 if(LLAMA2CPP_BUILD_TESTS)
     enable_testing()
