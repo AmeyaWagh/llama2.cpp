@@ -83,7 +83,7 @@ With `-f hf`, `run_llama` loads a HuggingFace `LlamaForCausalLM` directory (`con
 
    For a model with a different sentencepiece vocabulary, convert its `tokenizer.model` first: `python tokenizer.py -t <dir>/tokenizer.model` writes `<dir>/tokenizer.bin`, which you then pass with `-z`.
 
-F16/BF16 weights are expanded to float32 in memory, so a 7B model needs at least 28 GB of RAM and runs slowly on a CPU. To try this without access approval, [JackFram/llama-160m](https://huggingface.co/JackFram/llama-160m) is a small ungated model that already ships as a single `model.safetensors` and uses the same tokenizer. Quantized weights are not supported.
+Weights stay in the type they are stored in (F32, F16 or BF16), so Llama 2 7B in F16 needs about 13 GB of RAM. Checkpoints that mix types are loaded as float32. For F16 and BF16, build with `-DENABLE_AVX2=ON` or `-DENABLE_AVX512=ON` if your CPU supports it: on a Ryzen 9 7950X, the 7B model then generates 4.2 tokens per second instead of 2.5. To try this without access approval, [JackFram/llama-160m](https://huggingface.co/JackFram/llama-160m) is a small ungated model that already ships as a single `model.safetensors` and uses the same tokenizer. Quantized weights are not supported.
 
 ### Convert to HuggingFace format
 

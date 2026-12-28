@@ -93,16 +93,15 @@ TEST(HFLoader, ReadsF32F16AndBF16Tensors) {
 
     hf_detail::SafetensorsReader reader(path);
     for (const char *name : {"f32_tensor", "f16_tensor", "bf16_tensor"}) {
-        auto values = reader.readF32(name);
-        ASSERT_EQ(values.size(), 4u) << name;
+        Tensor<CPU, float32_t> values(Shape(4));
+        reader.load(name, TensorView<float32_t>(values));
         for (size_t i = 0; i < 4; ++i) EXPECT_FLOAT_EQ(values[i], expected[i]) << name << "[" << i << "]";
     }
     std::filesystem::remove(path);
 }
 
 // Pins the exact row order of the Q/K permutation. The export->load round trip
-// below can't catch a swapped permuteQK/unpermuteQK pair, since they'd still be
-// inverses of each other, but real HF checkpoints would load scrambled.
+// below can't catch a wrong order, since export and load would still agree, but real HF checkpoints would load scrambled.
 TEST(HFLoader, PermutesQKRowsToHuggingFaceLayout) {
     // 2 heads, head_size 8, 2 columns; row r holds {10r, 10r+1}. head_size must
     // be > 4: at 4 the permutation is its own inverse and a swap goes unnoticed.
@@ -119,7 +118,6 @@ TEST(HFLoader, PermutesQKRowsToHuggingFaceLayout) {
     const auto hf = makeRows({0, 2, 4, 6, 1, 3, 5, 7, 8, 10, 12, 14, 9, 11, 13, 15});
 
     EXPECT_EQ(permuteQK(native.data(), 2, 8, 2), hf);
-    EXPECT_EQ(unpermuteQK(hf.data(), 2, 8, 2), native);
 }
 
 // An incomplete download must fail loudly instead of loading as zeros.
@@ -137,7 +135,8 @@ TEST(HFLoaderDeathTest, RejectsTruncatedOrInconsistentFiles) {
     const auto fails = ::testing::ExitedWithCode(EXIT_FAILURE);
 
     writeFile(header, 16);
-    EXPECT_EQ(hf_detail::SafetensorsReader(path).readF32("t").size(), 4u);
+    Tensor<CPU, float32_t> t(Shape(4));
+    hf_detail::SafetensorsReader(path).load("t", TensorView<float32_t>(t));
 
     writeFile(header, 15);  // cut off inside the tensor data
     EXPECT_EXIT(hf_detail::SafetensorsReader{path}, fails, "truncated");
@@ -149,8 +148,11 @@ TEST(HFLoaderDeathTest, RejectsTruncatedOrInconsistentFiles) {
     std::filesystem::resize_file(path, 4);  // cut off inside the header length
     EXPECT_EXIT(hf_detail::SafetensorsReader{path}, fails, "truncated");
 
-    writeFile(R"({"t":{"dtype":"F32","shape":[3],"data_offsets":[0,16]}})", 16);
-    EXPECT_EXIT(hf_detail::SafetensorsReader(path).readF32("t"), fails, "expected 12");
+    writeFile(R"({"t":{"dtype":"F32","shape":[4],"data_offsets":[0,12]}})", 16);
+    EXPECT_EXIT(hf_detail::SafetensorsReader(path).load("t", TensorView<float32_t>(t)), fails, "has 12 bytes, expected 16");
+
+    writeFile(R"({"t":{"dtype":"F32","shape":[2,2],"data_offsets":[0,16]}})", 16);
+    EXPECT_EXIT(hf_detail::SafetensorsReader(path).load("t", TensorView<float32_t>(t)), fails, "has shape");
 
     std::filesystem::remove(path);
 }
@@ -168,7 +170,7 @@ TEST(HFLoader, RoundTripsExportedWeightsExactly) {
         std::string dir = (std::filesystem::temp_directory_path() / "llama2cpp_hf_loader_roundtrip").string();
         std::filesystem::remove_all(dir);
         exportHF(dir, model);
-        const auto loaded = loadHFModel(dir);
+        const auto loaded = std::get<Transformer<CPU, float32_t>>(loadHFModel(dir));
 
         EXPECT_EQ(loaded.getConfig().embed_dim, cfg.embed_dim);
         EXPECT_EQ(loaded.getConfig().hidden_dim, cfg.hidden_dim);
@@ -249,9 +251,84 @@ TEST(HFLoader, FallsBackToEmbeddingTableWhenLmHeadIsAbsent) {
         out.write(data.data(), static_cast<std::streamsize>(data.size()));
     }
 
-    const auto loaded = loadHFModel(dir);
+    const auto loaded = std::get<Transformer<CPU, float32_t>>(loadHFModel(dir));
 
     expectAllEqual(loaded.stateDict().at("output.weight"), model.stateDict().at("token_embedding_table.weight"), "output.weight");
 
     std::filesystem::remove_all(dir);
 }
+
+// Rewrites the F32 tensors of an exported checkpoint as Half. If keep_norm_f32,
+// the final norm stays F32.
+template <class Half>
+void convertCheckpoint(const std::string &path, const std::string &dtype, bool keep_norm_f32) {
+    std::ifstream in(path, std::ios::binary);
+    uint64_t header_len = 0;
+    in.read(reinterpret_cast<char *>(&header_len), sizeof(header_len));
+    std::string old_header(header_len, '\0');
+    in.read(old_header.data(), static_cast<std::streamsize>(header_len));
+    const std::string data((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+
+    std::string header;
+    std::string out;
+    const json::Value root = json::parse(old_header);
+    for (const auto &[name, info] : root.asObject()) {
+        if (name == "__metadata__") continue;
+        const bool keep = keep_norm_f32 && name == "model.norm.weight";
+        const size_t begin = static_cast<size_t>(info["data_offsets"].asArray()[0].asInt());
+        const size_t end = static_cast<size_t>(info["data_offsets"].asArray()[1].asInt());
+        const size_t out_begin = out.size();
+        for (size_t i = begin; i < end; i += sizeof(float32_t)) {
+            float32_t value;
+            std::memcpy(&value, data.data() + i, sizeof(value));
+            const Half half(value);
+            keep ? out.append(data, i, sizeof(value)) : out.append(reinterpret_cast<const char *>(&half), sizeof(half));
+        }
+        std::string shape;
+        for (const auto &dim : info["shape"].asArray()) shape += (shape.empty() ? "" : ",") + std::to_string(dim.asInt());
+        header += (header.empty() ? "{\"" : ",\"") + name + "\":{\"dtype\":\"" + (keep ? "F32" : dtype) + "\",\"shape\":[" + shape + "],\"data_offsets\":[" +
+                  std::to_string(out_begin) + "," + std::to_string(out.size()) + "]}";
+    }
+    header += "}";
+    header_len = header.size();
+    std::ofstream file(path, std::ios::binary | std::ios::trunc);
+    file.write(reinterpret_cast<const char *>(&header_len), sizeof(header_len));
+    file << header << out;
+}
+
+// F16 and BF16 checkpoints stay in their type, with exactly the stored values and
+// the same row order as F32 ones. Mixed checkpoints load as float32, unrounded.
+template <class DType>
+void checkHalfPrecision(const std::string &dtype) {
+    using Half = WeightType<DType>;
+    const TransformerConfig cfg{.embed_dim = 16, .hidden_dim = 24, .num_layers = 2, .num_heads = 2, .num_kv_heads = 1, .vocab_size = 10, .seq_len = 32};
+    const auto model = makeRandomModel(cfg, /*seed=*/5);
+    const std::string dir = (std::filesystem::temp_directory_path() / ("llama2cpp_hf_loader_" + dtype)).string();
+
+    std::filesystem::remove_all(dir);
+    exportHF(dir, model);
+    convertCheckpoint<Half>(dir + "/model.safetensors", dtype, /*keep_norm_f32=*/false);
+    const auto loaded = loadHFModel(dir);
+    ASSERT_TRUE((std::holds_alternative<Transformer<CPU, DType>>(loaded)));
+    const auto halves = std::get<Transformer<CPU, DType>>(loaded).stateDict();
+    for (const auto &[name, weight] : model.stateDict()) {
+        for (size_t i = 0; i < weight.numElements(); ++i) ASSERT_EQ(halves.at(name).data()[i].bits, Half(weight.data()[i]).bits) << name << " " << i;
+    }
+
+    std::filesystem::remove_all(dir);
+    exportHF(dir, model);
+    convertCheckpoint<Half>(dir + "/model.safetensors", dtype, /*keep_norm_f32=*/true);
+    const auto mixed = loadHFModel(dir);
+    ASSERT_TRUE((std::holds_alternative<Transformer<CPU, float32_t>>(mixed)));
+    const auto floats = std::get<Transformer<CPU, float32_t>>(mixed).stateDict();
+    for (const auto &[name, weight] : model.stateDict()) {
+        for (size_t i = 0; i < weight.numElements(); ++i) {
+            const float32_t expected = name == "rms_final.weight" ? weight.data()[i] : static_cast<float32_t>(Half(weight.data()[i]));
+            ASSERT_EQ(floats.at(name).data()[i], expected) << name << " " << i;
+        }
+    }
+    std::filesystem::remove_all(dir);
+}
+
+TEST(HFLoader, KeepsF16Weights) { checkHalfPrecision<Float16Weights>("F16"); }
+TEST(HFLoader, KeepsBF16Weights) { checkHalfPrecision<BFloat16Weights>("BF16"); }
