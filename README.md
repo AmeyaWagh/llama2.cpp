@@ -31,18 +31,31 @@ wget https://huggingface.co/karpathy/tinyllamas/resolve/main/stories110M.bin  # 
 
 ### Build
 
+Run all commands from the repo root. For the fastest build, first check which SIMD instructions your CPU supports (on Linux):
+
 ```bash
-mkdir build
-cd build
-cmake .. -DCMAKE_BUILD_TYPE=Release
-make
+grep -owE 'avx512f|avx2' /proc/cpuinfo | sort -u
 ```
 
-This also builds the unit tests by default (`-DLLAMA2CPP_BUILD_TESTS=OFF` to skip them) — see [tests](#tests). Add `-DENABLE_AVX2=ON` or `-DENABLE_AVX512=ON` if your CPU supports it, for faster inference. Build outputs land in `build/`: `run_llama` (the CLI binary) and `libllama2cpp_core.so`.
+Then run **one** of these:
+
+```bash
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DENABLE_AVX512=ON   # if avx512f is listed
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DENABLE_AVX2=ON     # if only avx2 is listed
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release                      # if neither is listed
+```
+
+And build:
+
+```bash
+cmake --build build -j
+```
+
+This also builds the unit tests by default (`-DLLAMA2CPP_BUILD_TESTS=OFF` to skip them) — see [tests](#tests). Build outputs land in `build/`: `run_llama` (the CLI binary) and `libllama2cpp_core.so`.
 
 ### Run inference
 
-The checkpoint's default tokenizer path is `../tokenizer.bin` (relative to wherever you run the binary from), so either run from `build/` or point `-z` at the repo-root `tokenizer.bin` explicitly:
+From the repo root, point `-z` at `tokenizer.bin`, because the default path is `../tokenizer.bin`, relative to the folder you run the binary from:
 
 ```bash
 ./build/run_llama stories15M.bin -z tokenizer.bin
@@ -83,7 +96,15 @@ With `-f hf`, `run_llama` loads a HuggingFace `LlamaForCausalLM` directory (`con
 
    For a model with a different sentencepiece vocabulary, convert its `tokenizer.model` first: `python tokenizer.py -t <dir>/tokenizer.model` writes `<dir>/tokenizer.bin`, which you then pass with `-z`.
 
-Weights stay in the type they are stored in (F32, F16 or BF16), so Llama 2 7B in F16 needs about 13 GB of RAM. Checkpoints that mix types are loaded as float32. For F16 and BF16, build with `-DENABLE_AVX2=ON` or `-DENABLE_AVX512=ON` if your CPU supports it: on a Ryzen 9 7950X, the 7B model then generates 4.2 tokens per second instead of 2.5. To try this without access approval, [JackFram/llama-160m](https://huggingface.co/JackFram/llama-160m) is a small ungated model that already ships as a single `model.safetensors` and uses the same tokenizer. Quantized weights are not supported.
+Weights stay in the type they are stored in (F32, F16 or BF16), so Llama 2 7B in F16 needs about 13 GB of RAM. Checkpoints that mix types are loaded as float32. Quantized weights are not supported. For F16 and BF16, an AVX2 or AVX-512 [build](#build) matters most: on a Ryzen 9 7950X, the 7B model then generates 4.2 tokens per second instead of 2.5.
+
+To try this without access approval, use [JackFram/llama-160m](https://huggingface.co/JackFram/llama-160m), a small ungated model that already ships as a single `model.safetensors` and uses the same tokenizer. It is not a chat model, so give it a text to continue:
+
+```bash
+pip install huggingface_hub
+hf download JackFram/llama-160m --include "config.json" --include "model.safetensors" --local-dir ./llama-160m
+./build/run_llama ./llama-160m -z tokenizer.bin -f hf -t 0 -n 64 -i "The capital of France is"
+```
 
 ### Convert to HuggingFace format
 
@@ -118,7 +139,7 @@ tokenizer = AutoTokenizer.from_pretrained("./weights")
 ### Tests
 
 ```bash
-cd build && ctest --output-on-failure
+ctest --test-dir build --output-on-failure
 # or individually:
 ./build/test_tensor
 ./build/test_tokenizer
@@ -129,7 +150,6 @@ cd build && ctest --output-on-failure
 ### TODO:
 - support the quantized model.
 - Add CUDA tensor support.
-- Add AVX512 support to CPU.
 - Modularize the RoPE.
 - Package Tokenizer and Sampler into a standalone library.
 
