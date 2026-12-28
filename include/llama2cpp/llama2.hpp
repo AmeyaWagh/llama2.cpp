@@ -7,6 +7,7 @@
 #include <transformers-lite/core/tensor.hpp>
 #include <transformers-lite/core/types.hpp>
 #include <transformers-lite/layers/transformer.hpp>
+#include <variant>
 #include <vector>
 
 #include "hf_loader.hpp"
@@ -80,14 +81,13 @@ struct Llama2Config {
  */
 class Llama2 {
    public:
-    using Model = Transformer<CPU, float32_t>;
-
-    Llama2(const Llama2Config &config) : m_config(config), m_transformer(nullptr), m_tokenizer(nullptr), m_sampler(nullptr) {
-        m_transformer = std::make_unique<Model>(config.checkpoint_format == "hf" ? loadHFModel(config.checkpoint_path) : loadModel(config.checkpoint_path));
-        if (m_config.steps == 0 || m_config.steps > m_transformer->getConfig().seq_len)
-            m_config.steps = m_transformer->getConfig().seq_len;  // override to ~max length
-        m_tokenizer = std::make_unique<Tokenizer>(m_config.tokenizer_path, m_transformer->getConfig().vocab_size);
-        m_sampler = std::make_unique<Sampler>(m_transformer->getConfig().vocab_size, m_config.temperature, m_config.topp, m_config.rng_seed);
+    Llama2(const Llama2Config &config)
+        : m_config(config),
+          m_model(config.checkpoint_format == "hf" ? loadHFModel(config.checkpoint_path) : AnyTransformer(loadModel(config.checkpoint_path))) {
+        const TransformerConfig &t_config = std::visit([](const auto &model) -> const TransformerConfig & { return model.getConfig(); }, m_model);
+        if (m_config.steps == 0 || m_config.steps > t_config.seq_len) m_config.steps = t_config.seq_len;  // override to ~max length
+        m_tokenizer = std::make_unique<Tokenizer>(m_config.tokenizer_path, t_config.vocab_size);
+        m_sampler = std::make_unique<Sampler>(t_config.vocab_size, m_config.temperature, m_config.topp, m_config.rng_seed);
     }
 
     ~Llama2() {}
@@ -232,13 +232,14 @@ class Llama2 {
     // Runs the model on the next `count` tokens of the sequence, starting at position `pos`,
     // and samples the token that follows them.
     int forwardAndSample(int *tokens, int count, int pos) {
-        auto &logits = m_transformer->forward(TensorView<int>(tokens, Shape(count)), pos);  // (count, vocab_size)
-        Tensor<CPU, float32_t> last(logits.slice(static_cast<size_t>(count - 1)));          // borrows the last row
+        const TensorView<int> input(tokens, Shape(count));
+        auto &logits = std::visit([&](auto &model) -> Tensor<CPU, float32_t> & { return model.forward(input, pos); }, m_model);  // (count, vocab_size)
+        Tensor<CPU, float32_t> last(logits.slice(static_cast<size_t>(count - 1)));                                               // borrows the last row
         return m_sampler->sample(last);
     }
 
     Llama2Config m_config;
-    std::unique_ptr<Model> m_transformer;
+    AnyTransformer m_model;
     Tokenizer::ptr m_tokenizer;
     Sampler::ptr m_sampler;
 };
