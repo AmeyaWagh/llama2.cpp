@@ -189,9 +189,9 @@ class Llama2 {
                     }
                 }
                 // get the user prompt
-                if (pos == 0 && cli_user_prompt.empty()) {
-                    // user prompt for position 0 was passed in, use it
-                    strcpy(user_prompt, cli_user_prompt.c_str());
+                if (pos == 0 && !cli_user_prompt.empty()) {
+                    // user prompt for position 0 was passed in, use it (truncated to fit, like read_stdin)
+                    snprintf(user_prompt, sizeof(user_prompt), "%s", cli_user_prompt.c_str());
                 } else {
                     // otherwise get user prompt from stdin
                     read_stdin("User: ", user_prompt, sizeof(user_prompt));
