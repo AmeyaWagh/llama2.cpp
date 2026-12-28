@@ -7,6 +7,7 @@
 #include <fstream>
 #include <iostream>
 #include <string>
+#include <transformers-lite/core/init.hpp>
 #include <transformers-lite/core/state_dict.hpp>
 #include <transformers-lite/core/types.hpp>
 #include <transformers-lite/layers/transformer.hpp>
@@ -32,7 +33,10 @@ inline auto loadModel(const std::string &checkpoint_path) -> Transformer<CPU, fl
     const bool shared_weights = config.vocab_size > 0;
     config.vocab_size = std::abs(config.vocab_size);
 
-    Transformer<CPU, float32_t> model(config);
+    Transformer<CPU, float32_t> model = [&] {
+        const SkipRandomInit skip;  // every weight is read from the file
+        return Transformer<CPU, float32_t>(config);
+    }();
     const StateDict<float32_t> weights = model.stateDict();  // views of the model's weights
 
     auto read = [&](const std::string &name) {
@@ -72,42 +76,22 @@ inline auto loadModel(const std::string &checkpoint_path) -> Transformer<CPU, fl
 // Safetensors export
 // ---------------------------------------------------------------------------
 
-// Permutes Q or K weight rows from this codebase's native RoPE layout to
-// HuggingFace's layout, so that HF's `rotate_half`-based RoPE produces the
-// same attention scores as this codebase's adjacent-pair RoPE kernel
-// (ops/cpu_ops.hpp::rope, which rotates (vec[i], vec[i+1]) pairs).
-//   dst[h*hs + p]        = src[h*hs + 2*p]
-//   dst[h*hs + hs/2 + p] = src[h*hs + 2*p+1]
+// HuggingFace's row for row `row` of a Q or K weight. Its `rotate_half`-based RoPE
+// rotates the first half of each head against the second, while this codebase's
+// kernel (ops/cpu_ops.hpp::rope) rotates adjacent pairs, so HF stores each head's
+// even rows first and then its odd rows.
 //
-// This is export.py::permute_original() — verified against it directly, and
-// against the RoPE math itself (hf_rope(permuteQK(x)) == permuteQK(native_rope(x))
-// for every position), not just assumed from the variable names.
-static std::vector<float32_t> permuteQK(const float32_t *src, size_t n_heads, size_t head_size, size_t dim_in) {
-    const size_t half = head_size / 2;
-    std::vector<float32_t> dst(n_heads * head_size * dim_in);
-    for (size_t h = 0; h < n_heads; ++h) {
-        for (size_t p = 0; p < half; ++p) {
-            std::copy_n(src + (h * head_size + 2 * p) * dim_in, dim_in, dst.data() + (h * head_size + p) * dim_in);
-            std::copy_n(src + (h * head_size + 2 * p + 1) * dim_in, dim_in, dst.data() + (h * head_size + half + p) * dim_in);
-        }
-    }
-    return dst;
+// This is the row order of export.py::permute_original().
+inline size_t hfRow(size_t row, size_t head_size) {
+    const size_t in_head = row % head_size;
+    return row - in_head + in_head / 2 + (in_head % 2) * (head_size / 2);
 }
 
-// Inverse of permuteQK: un-permutes HuggingFace Q/K rows back into this
-// codebase's native adjacent-pair RoPE layout. Used when loading a
-// HuggingFace checkpoint for inference with this codebase's RoPE kernel.
-// This is export.py::permute_reverse().
-//   dst[h*hs + 2*p]   = src[h*hs + p]
-//   dst[h*hs + 2*p+1] = src[h*hs + hs/2 + p]
-static std::vector<float32_t> unpermuteQK(const float32_t *src, size_t n_heads, size_t head_size, size_t dim_in) {
-    const size_t half = head_size / 2;
+// Copies a Q or K weight into HuggingFace's row order, see hfRow().
+inline std::vector<float32_t> permuteQK(const float32_t *src, size_t n_heads, size_t head_size, size_t dim_in) {
     std::vector<float32_t> dst(n_heads * head_size * dim_in);
-    for (size_t h = 0; h < n_heads; ++h) {
-        for (size_t p = 0; p < half; ++p) {
-            std::copy_n(src + (h * head_size + p) * dim_in, dim_in, dst.data() + (h * head_size + 2 * p) * dim_in);
-            std::copy_n(src + (h * head_size + half + p) * dim_in, dim_in, dst.data() + (h * head_size + 2 * p + 1) * dim_in);
-        }
+    for (size_t row = 0; row < n_heads * head_size; ++row) {
+        std::copy_n(src + row * dim_in, dim_in, dst.data() + hfRow(row, head_size) * dim_in);
     }
     return dst;
 }
