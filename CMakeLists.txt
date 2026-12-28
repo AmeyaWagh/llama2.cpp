@@ -92,6 +92,10 @@ if(LLAMA2CPP_BUILD_TESTS)
     target_link_libraries(test_hf_loader PRIVATE llama2cpp_core GTest::gtest_main)
     add_test(NAME test_hf_loader COMMAND test_hf_loader)
 
+    add_executable(test_sampler tests/test_sampler.cpp)
+    target_link_libraries(test_sampler PRIVATE llama2cpp_core GTest::gtest_main)
+    add_test(NAME test_sampler COMMAND test_sampler)
+
     add_executable(test_llama2 tests/test_llama2.cpp)
     target_compile_definitions(test_llama2 PRIVATE
         LLAMA2CPP_TOKENIZER_BIN="${PROJECT_SOURCE_DIR}/tokenizer.bin")

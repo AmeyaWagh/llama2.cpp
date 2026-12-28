@@ -1,6 +1,7 @@
 #ifndef LLAMA2CPP_SAMPLER_HPP
 #define LLAMA2CPP_SAMPLER_HPP
 #include <algorithm>
+#include <chrono>
 #include <cstdlib>
 #include <transformers-lite/core/ops.hpp>
 #include <transformers-lite/core/types.hpp>
@@ -26,8 +27,9 @@ class Sampler {
    public:
     using ptr = std::unique_ptr<Sampler>;
 
+    // rng_seed = 0 seeds from the clock
     Sampler(int vocab_size_, float32_t temperature_, float32_t topp_, unsigned long long rng_seed)
-        : m_vocab_size(vocab_size_), m_temperature(temperature_), m_topp(topp_), m_rng_state(rng_seed) {
+        : m_vocab_size(vocab_size_), m_temperature(temperature_), m_topp(topp_), m_rng_state(rng_seed != 0 ? rng_seed : seedFromClock()) {
         // buffer only used with nucleus sampling; may not need but it's ~small
         probindex.resize(m_vocab_size);
     }
@@ -63,6 +65,11 @@ class Sampler {
     }
 
    private:
+    static unsigned long long seedFromClock() {
+        // never 0, because xorshift would then only return zeros
+        return static_cast<unsigned long long>(std::chrono::high_resolution_clock::now().time_since_epoch().count()) | 1;
+    }
+
     unsigned int random_u32(unsigned long long *state) {
         // xorshift rng: https://en.wikipedia.org/wiki/Xorshift#xorshift.2A
         *state ^= *state >> 12;
