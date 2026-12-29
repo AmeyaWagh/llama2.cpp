@@ -188,7 +188,7 @@ class Tokenizer : public TokenizerBase {
         return {tokens.data(), tokens.data() + n_tokens};
     }
 
-    void encode(std::string text, const int8_t bos, const int8_t eos, Tensor<CPU, int> &tokens, int &n_tokens) {
+    void encode(std::string text, const int8_t bos, const int8_t eos, Tensor<CPU, int> &tokens, int &n_tokens) override {
         // encode the string text (input) into an upper-bound preallocated tokens[] array
         // bos != 0 means prepend the BOS token (=1), eos != 0 means append the EOS token (=2)
 
@@ -307,7 +307,7 @@ class Tokenizer : public TokenizerBase {
         }
     }
 
-    auto decode(int prev_token, int token) -> std::string {
+    auto decode(int prev_token, int token) -> std::string override {
         char *piece = m_vocabulary.getPiece(token);
         // following BOS (1) token, sentencepiece decoder strips any leading whitespace (see PR #89)
         if (prev_token == 1 && piece[0] == ' ') {
