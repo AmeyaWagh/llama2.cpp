@@ -7,6 +7,7 @@
 #include <llama2cpp/utils.hpp>
 #include <string>
 #include <transformers-lite/core/init.hpp>
+#include <vector>
 
 #include "gtest/gtest.h"
 
@@ -27,7 +28,60 @@ void expectAllEqual(const TensorView<float32_t> &a, const TensorView<float32_t> 
     }
 }
 
+// Writes a llama2.c .bin checkpoint, in the order of legacy_export() in export.py.
+void writeBin(const std::string &path, const Transformer<CPU, float32_t> &model, bool shared_weights) {
+    const TransformerConfig &cfg = model.getConfig();
+    const StateDict<float32_t> weights = model.stateDict();
+    std::ofstream file(path, std::ios::binary);
+    const int32_t header[7] = {
+        cfg.embed_dim, cfg.hidden_dim, cfg.num_layers, cfg.num_heads, cfg.num_kv_heads, shared_weights ? cfg.vocab_size : -cfg.vocab_size, cfg.seq_len};
+    file.write(reinterpret_cast<const char *>(header), sizeof(header));
+    const auto write = [&](const std::string &name) {
+        const TensorView<float32_t> weight = weights.at(name);
+        file.write(reinterpret_cast<const char *>(weight.data()), static_cast<std::streamsize>(weight.numBytes()));
+    };
+    write("token_embedding_table.weight");
+    for (const char *name :
+         {"attention_norm", "attention.wq", "attention.wk", "attention.wv", "attention.wo", "ffn_norm", "feedforward.w1", "feedforward.w2", "feedforward.w3"}) {
+        for (int i = 0; i < cfg.num_layers; ++i) write("layers." + std::to_string(i) + "." + name + ".weight");
+    }
+    write("rms_final.weight");
+    // the cosines and sines of RoPE, which are not used any more
+    const std::vector<float32_t> rope(static_cast<size_t>(cfg.seq_len * (cfg.embed_dim / cfg.num_heads)), -99.0F);
+    file.write(reinterpret_cast<const char *>(rope.data()), static_cast<std::streamsize>(rope.size() * sizeof(float32_t)));
+    if (!shared_weights) write("output.weight");
+}
+
+const TransformerConfig kBinConfig{.embed_dim = 16, .hidden_dim = 24, .num_layers = 2, .num_heads = 4, .num_kv_heads = 2, .vocab_size = 20, .seq_len = 8};
+
+std::string binPath(const std::string &name) { return (std::filesystem::temp_directory_path() / ("llama2cpp_test_" + name + ".bin")).string(); }
+
 }  // namespace
+
+TEST(BinLoader, LoadsSharedAndSeparateOutputWeights) {
+    const auto model = makeRandomModel(kBinConfig, 7);
+    for (const bool shared_weights : {true, false}) {
+        const std::string path = binPath("output_weights");
+        writeBin(path, model, shared_weights);
+        const auto loaded = loadModel(path);
+        std::filesystem::remove(path);
+        const StateDict<float32_t> expected = model.stateDict();
+        for (const auto &[name, weight] : loaded.stateDict()) {
+            const bool is_shared = shared_weights && name == "output.weight";
+            expectAllEqual(weight, expected.at(is_shared ? "token_embedding_table.weight" : name), name);
+        }
+    }
+}
+
+TEST(BinLoaderDeathTest, RejectsTruncatedFiles) {
+    const std::string path = binPath("truncated");
+    writeBin(path, makeRandomModel(kBinConfig, 7), false);
+    for (const uintmax_t size : {std::filesystem::file_size(path) - 4, uintmax_t{1000}, uintmax_t{10}}) {
+        std::filesystem::resize_file(path, size);
+        EXPECT_EXIT(loadModel(path), ::testing::ExitedWithCode(EXIT_FAILURE), "ends too early");
+    }
+    std::filesystem::remove(path);
+}
 
 TEST(JsonLite, ParsesObjectsArraysAndScalars) {
     auto root = json::parse(R"({"a": 1, "b": [1, 2, 3], "c": {"d": "hello"}, "e": true, "f": null})");

@@ -28,6 +28,12 @@ inline auto loadModel(const std::string &checkpoint_path) -> Transformer<CPU, fl
     // The header is seven int32s, in the order of TransformerConfig's first fields.
     int32_t header[7] = {};
     file.read(reinterpret_cast<char *>(header), sizeof(header));
+    const auto checkComplete = [&] {
+        if (file) return;
+        std::cerr << checkpoint_path << " ends too early, so it is incomplete or not a llama2.c checkpoint\n";
+        std::exit(EXIT_FAILURE);
+    };
+    checkComplete();
     TransformerConfig config{.embed_dim = header[0],
                              .hidden_dim = header[1],
                              .num_layers = header[2],
@@ -68,13 +74,15 @@ inline auto loadModel(const std::string &checkpoint_path) -> Transformer<CPU, fl
 
     if (!shared_weights) {
         const size_t head_dim = static_cast<size_t>(config.embed_dim / config.num_heads);
-        file.seekg((config.embed_dim + config.seq_len * head_dim) * sizeof(float32_t), std::ios::cur);
+        // skip the cosines and sines of RoPE, (seq_len, head_dim / 2) each, which are not used any more
+        file.seekg(static_cast<std::streamoff>(config.seq_len * head_dim * sizeof(float32_t)), std::ios::cur);
         read("output.weight");
     } else {
         const TensorView<float32_t> embedding = weights.at("token_embedding_table.weight");
         TensorView<float32_t> output = weights.at("output.weight");
         std::copy_n(embedding.data(), embedding.numElements(), output.data());
     }
+    checkComplete();
     return model;
 }
 
