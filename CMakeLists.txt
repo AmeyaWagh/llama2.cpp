@@ -18,18 +18,32 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON CACHE INTERNAL "")
 
 option(BUILD_EXAMPLES "Build examples" OFF)
 
-find_package(OpenMP)
-if (OPENMP_FOUND)
-    set (CMAKE_C_FLAGS "${CMAKE_C_FLAGS} ${OpenMP_C_FLAGS}")
-    set (CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} ${OpenMP_CXX_FLAGS}")
-    set (CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS} ${OpenMP_EXE_LINKER_FLAGS}")
+# Apple Clang has no OpenMP of its own: use Homebrew's libomp (`brew install libomp`).
+if(APPLE AND CMAKE_CXX_COMPILER_ID STREQUAL "AppleClang" AND NOT OpenMP_CXX_FLAGS)
+    find_program(BREW_EXECUTABLE brew)
+    if(BREW_EXECUTABLE)
+        execute_process(COMMAND ${BREW_EXECUTABLE} --prefix libomp
+                        OUTPUT_VARIABLE LIBOMP_PREFIX
+                        OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
+    endif()
+    if(LIBOMP_PREFIX AND EXISTS "${LIBOMP_PREFIX}/lib/libomp.dylib")
+        set(OpenMP_CXX_FLAGS "-Xpreprocessor -fopenmp -I${LIBOMP_PREFIX}/include")
+        set(OpenMP_CXX_LIB_NAMES "omp")
+        set(OpenMP_omp_LIBRARY "${LIBOMP_PREFIX}/lib/libomp.dylib")
+    else()
+        message(WARNING "OpenMP not found; the kernels will run on one thread. Install it with `brew install libomp`.")
+    endif()
 endif()
+find_package(OpenMP)
 
 set(CMAKE_CXX_FLAGS_DEBUG "-g")
 set(CMAKE_CXX_FLAGS_RELEASE "-O3")
 
 include_directories(include)
 
+# Keep the submodule's own tests off even if an old cache still has BUILD_TESTS=ON
+# (see the note on LLAMA2CPP_BUILD_TESTS above). A normal variable overrides its option().
+set(BUILD_TESTS OFF)
 add_subdirectory(third_party/transformers-lite-cpp)
 
 add_library(llama2cpp_core SHARED)
@@ -51,6 +65,9 @@ target_include_directories(llama2cpp_core PUBLIC
 )
 set_target_properties(llama2cpp_core PROPERTIES LINKER_LANGUAGE CXX)
 target_link_libraries(llama2cpp_core transformers_lite)
+if(OpenMP_CXX_FOUND)
+    target_link_libraries(llama2cpp_core OpenMP::OpenMP_CXX)
+endif()
 
 add_executable(
     run_llama src/main.cpp

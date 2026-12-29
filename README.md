@@ -45,6 +45,8 @@ cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DENABLE_AVX2=ON     # if only av
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release                      # if neither is listed
 ```
 
+On Apple Silicon and other 64-bit Arm CPUs, skip the check and use the last line: the NEON kernels are always used there. On macOS, install OpenMP first with `brew install libomp` (CMake finds it), or the model runs on one thread.
+
 And build:
 
 ```bash
