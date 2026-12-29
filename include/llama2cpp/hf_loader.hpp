@@ -26,17 +26,15 @@
 
 // ----------------------------------------------------------------------------
 // Loads a HuggingFace LlamaForCausalLM checkpoint directory (config.json +
-// a single-file model.safetensors) into a Transformer, so it can run through
+// model.safetensors) into a Transformer, so it can run through
 // the exact same Llama2 inference path as a native llama2.c .bin checkpoint.
 //
 // Scope (see README for the reasoning):
 //  - model.safetensors, or several files listed in model.safetensors.index.json.
 //  - F32, F16, and BF16 weights stay in the type they are stored in, see
 //    loadHFModel(); no quantized (int8/int4/...) dtypes.
-//  - tokenizer is NOT loaded from the HF directory — this codebase's BPE
-//    tokenizer only understands the llama2.c tokenizer.bin format. Convert a
-//    HF tokenizer.model to tokenizer.bin offline with tokenizer.py first,
-//    and pass it via -z as usual.
+//  - weights only. The directory's tokenizer.json is read by loadHFTokenizer()
+//    in llama2.hpp.
 
 namespace llama2cpp {
 using namespace transformers_lite;

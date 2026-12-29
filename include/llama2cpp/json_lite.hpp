@@ -31,6 +31,7 @@ class Value {
 
     [[nodiscard]] bool isNull() const { return std::holds_alternative<std::nullptr_t>(m_data); }
     [[nodiscard]] bool isObject() const { return std::holds_alternative<Object>(m_data); }
+    [[nodiscard]] bool isBool() const { return std::holds_alternative<bool>(m_data); }
     [[nodiscard]] bool isArray() const { return std::holds_alternative<Array>(m_data); }
 
     [[nodiscard]] const std::string &asString() const { return std::get<std::string>(m_data); }

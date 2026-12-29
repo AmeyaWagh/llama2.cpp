@@ -57,11 +57,21 @@ bool read_stdin(const char *guide, std::string &line) {
  * @brief LLama2 app config.
  *
  */
+// The tokenizer in a HuggingFace model directory, or nullptr if there is no tokenizer.json.
+inline auto loadHFTokenizer(const std::string &hf_dir, int vocab_size) -> std::unique_ptr<TokenizerBase> {
+    const auto path = std::filesystem::path(hf_dir) / "tokenizer.json";
+    if (!std::filesystem::exists(path)) return nullptr;
+    if (auto tokenizer = Tokenizer::tryLoad(hf_dir, vocab_size)) return tokenizer;
+    if (auto tokenizer = Llama3Tokenizer::tryLoad(hf_dir)) return tokenizer;
+    std::cerr << path.string() << " is not a Llama 2 or Llama 3 tokenizer. Pass the model's tokenizer.bin with -z instead\n";
+    std::exit(EXIT_FAILURE);
+}
+
 struct Llama2Config {
     // default parameters
     std::string checkpoint_path = "";       // e.g. out/model.bin, or a HF checkpoint dir if checkpoint_format == "hf"
     std::string checkpoint_format = "bin";  // "bin" (llama2.c .bin file) or "hf" (config.json + model.safetensors dir)
-    std::string tokenizer_path = "";        // default: the Llama 3 tokenizer in checkpoint_path, if there is one, or ../tokenizer.bin
+    std::string tokenizer_path = "";        // default: the tokenizer.json in checkpoint_path, if there is one, or ../tokenizer.bin
     float32_t temperature = 1.0f;           // 0.0 = greedy deterministic. 1.0 = original. don't set higher
     float32_t topp = 0.9f;                  // top-p in nucleus sampling. 1.0 = off. 0.9 works well, but slower
     int32_t steps = 256;                    // number of steps to run for
@@ -82,7 +92,7 @@ class Llama2 {
         const TransformerConfig &t_config = std::visit([](const auto &model) -> const TransformerConfig & { return model.getConfig(); }, m_model);
         if (m_config.steps == 0 || m_config.steps > t_config.seq_len) m_config.steps = t_config.seq_len;  // override to ~max length
         if (config.checkpoint_format == "hf" && config.tokenizer_path.empty()) {
-            m_tokenizer = Llama3Tokenizer::tryLoad(config.checkpoint_path);
+            m_tokenizer = loadHFTokenizer(config.checkpoint_path, t_config.vocab_size);
         }
         if (!m_tokenizer) {
             m_tokenizer = std::make_unique<Tokenizer>(config.tokenizer_path.empty() ? "../tokenizer.bin" : config.tokenizer_path, t_config.vocab_size);
