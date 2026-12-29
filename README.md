@@ -99,14 +99,14 @@ Only Llama 3.2 1B has been tested so far. It gives the same logits as `transform
    hf download meta-llama/Llama-2-7b-chat-hf --include "*.json" --include "*.safetensors" --local-dir ./Llama-2-7b-chat-hf
    ```
 
-2. Run it. The `tokenizer.bin` in this repo is already the Llama 2 tokenizer:
+2. Run it. As for Llama 3, the tokenizer is read from the model's `tokenizer.json`:
 
    ```bash
-   ./build/run_llama ./Llama-2-7b-chat-hf -z tokenizer.bin -f hf -m chat
-   ./build/run_llama ./Llama-2-7b-chat-hf -z tokenizer.bin -f hf -t 0 -n 64 -i "The capital of France is"
+   ./build/run_llama ./Llama-2-7b-chat-hf -f hf -m chat
+   ./build/run_llama ./Llama-2-7b-chat-hf -f hf -t 0 -n 64 -i "The capital of France is"
    ```
 
-   For a model with a different sentencepiece vocabulary, convert its `tokenizer.model` first: `python tokenizer.py -t <dir>/tokenizer.model` writes `<dir>/tokenizer.bin`, which you then pass with `-z`.
+If a model has no `tokenizer.json`, or one of another kind, pass a `tokenizer.bin` with `-z`. The one in this repo is Llama 2's. For another sentencepiece vocabulary, `python tokenizer.py -t <dir>/tokenizer.model` writes `<dir>/tokenizer.bin`.
 
 Weights stay in the type they are stored in (F32, F16 or BF16), so Llama 2 7B in F16 needs about 13 GB of RAM. Checkpoints that mix types are loaded as float32. Quantized weights are not supported. For F16 and BF16, an AVX2 or AVX-512 [build](#build) matters most: on a Ryzen 9 7950X, the 7B model then generates 4.2 tokens per second instead of 2.5.
 

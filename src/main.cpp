@@ -30,7 +30,8 @@ struct ConsoleArgs {
         std::cout << "  -s <int>    random seed, default 0 = from the clock\n" << std::endl;
         std::cout << "  -n <int>    number of steps to run for, default 256. 0 = max_seq_len\n" << std::endl;
         std::cout << "  -i <string> input prompt\n" << std::endl;
-        std::cout << "  -z <string> path to tokenizer.bin, default: ../tokenizer.bin. Not needed for Llama 3\n" << std::endl;
+        std::cout << "  -z <string> path to tokenizer.bin, default: ../tokenizer.bin. Not needed for\n              HuggingFace models with a tokenizer.json\n"
+                  << std::endl;
         std::cout << "  -c <int>    context length limit for -f hf, default 4096. More needs more memory\n" << std::endl;
         std::cout << "  -m <string> mode: generate|chat|export, default: generate\n" << std::endl;
         std::cout << "  -y <string> (optional) system prompt in chat mode\n" << std::endl;

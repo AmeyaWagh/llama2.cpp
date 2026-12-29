@@ -147,15 +147,6 @@ inline std::vector<std::string_view> splitText(std::string_view text) {
     return pieces;
 }
 
-inline std::string readFile(const std::string &path) {
-    std::ifstream file(path, std::ios::binary);
-    if (!file) {
-        std::cerr << "Couldn't open " << path << '\n';
-        std::exit(EXIT_FAILURE);
-    }
-    return {std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>()};
-}
-
 // tokenizer.json writes each byte as a printable character (GPT-2's mapping). Turns that back into bytes.
 inline std::string toBytes(const std::string &token) {
     static const std::array<int, 0x144> byte_of = [] {
@@ -188,7 +179,7 @@ class Llama3Tokenizer : public TokenizerBase {
     static auto tryLoad(const std::string &hf_dir) -> std::unique_ptr<Llama3Tokenizer> {
         const std::filesystem::path dir(hf_dir);
         if (!std::filesystem::exists(dir / "tokenizer.json")) return nullptr;
-        const json::Value root = json::parse(llama3_detail::readFile((dir / "tokenizer.json").string()));
+        const json::Value root = json::parse(tokenizer_detail::readFile((dir / "tokenizer.json").string()));
         if (!isLlama3(root)) return nullptr;
         return std::unique_ptr<Llama3Tokenizer>(new Llama3Tokenizer(root, dir));
     }
@@ -243,18 +234,7 @@ class Llama3Tokenizer : public TokenizerBase {
         const auto &merges = model["merges"].asArray();
         m_merges.reserve(merges.size());
         for (size_t rank = 0; rank < merges.size(); ++rank) {
-            // either ["a", "b"] or "a b"
-            std::string left;
-            std::string right;
-            if (merges[rank].isArray()) {
-                left = merges[rank][0].asString();
-                right = merges[rank][1].asString();
-            } else {
-                const std::string &both = merges[rank].asString();
-                const size_t space = both.find(' ');
-                left = both.substr(0, space);
-                right = both.substr(space + 1);
-            }
+            auto [left, right] = tokenizer_detail::mergePair(merges[rank]);
             left = llama3_detail::toBytes(left);
             right = llama3_detail::toBytes(right);
             m_merges.emplace(pairKey(m_ids.at(left), m_ids.at(right)), Merge{static_cast<int>(rank), m_ids.at(left + right)});
@@ -267,7 +247,7 @@ class Llama3Tokenizer : public TokenizerBase {
     }
 
     void loadSettings(const std::filesystem::path &dir) {
-        const json::Value config = json::parse(llama3_detail::readFile((dir / "config.json").string()));
+        const json::Value config = json::parse(tokenizer_detail::readFile((dir / "config.json").string()));
         m_bos = config.contains("bos_token_id") ? static_cast<int>(config["bos_token_id"].asInt()) : specialId("<|begin_of_text|>");
 
         // generation_config.json has all stop tokens, config.json often only one of them.
@@ -281,7 +261,7 @@ class Llama3Tokenizer : public TokenizerBase {
             }
         };
         if (std::filesystem::exists(dir / "generation_config.json")) {
-            addStopTokens(json::parse(llama3_detail::readFile((dir / "generation_config.json").string())));
+            addStopTokens(json::parse(tokenizer_detail::readFile((dir / "generation_config.json").string())));
         }
         addStopTokens(config);
         // Some Llama 3 checkpoints only list <|end_of_text|>, but chat models end their turns with <|eot_id|>.
@@ -290,7 +270,7 @@ class Llama3Tokenizer : public TokenizerBase {
         // The templates of Llama 3.1 and later always add a system message with dates, that of Llama 3 doesn't.
         for (const char *name : {"chat_template.jinja", "tokenizer_config.json"}) {
             if (std::filesystem::exists(dir / name) &&
-                llama3_detail::readFile((dir / name).string()).find("Cutting Knowledge Date: December 2023") != std::string::npos) {
+                tokenizer_detail::readFile((dir / name).string()).find("Cutting Knowledge Date: December 2023") != std::string::npos) {
                 m_dated_system_prompt = true;
             }
         }

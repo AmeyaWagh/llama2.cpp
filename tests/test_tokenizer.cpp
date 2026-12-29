@@ -1,4 +1,9 @@
-#include <llama2cpp/tokenizer.hpp>
+#include <unistd.h>
+
+#include <cstdio>
+#include <filesystem>
+#include <fstream>
+#include <llama2cpp/llama2.hpp>
 
 #include "gtest/gtest.h"
 
@@ -71,4 +76,58 @@ TEST(Tokenizer, EncodeDecodeRoundTripsPlainAsciiText) {
     const std::string text = "Once upon a time, there was a little girl named Lily.";
     auto tokens = encode(tokenizer, text, /*bos=*/1, /*eos=*/0);
     EXPECT_EQ(decodeAll(tokenizer, tokens), text);
+}
+
+namespace {
+
+// Writes a small tokenizer.json of Llama 2's kind, and returns its directory.
+std::string writeTokenizerJson(const std::string &merges, const std::string &steps) {
+    std::string vocab = R"("<unk>": 0, "<s>": 1, "</s>": 2)";
+    for (int b = 0; b < 256; ++b) {
+        char entry[32];
+        std::snprintf(entry, sizeof(entry), ", \"<0x%02X>\": %d", b, b + 3);
+        vocab += entry;
+    }
+    int id = 259;
+    for (const char *token : {"▁", "a", "b", "c", "ab", "bc", "▁ab", "abc"}) vocab += ", \"" + std::string(token) + "\": " + std::to_string(id++);
+
+    const auto dir = std::filesystem::temp_directory_path() / ("llama2cpp_test_tokenizer_" + std::to_string(getpid()));
+    std::filesystem::create_directories(dir);
+    std::ofstream(dir / "tokenizer.json") << R"({"added_tokens": [{"id": 1, "content": "<s>"}, {"id": 267, "content": "<pad>"}], )" << steps
+                                          << R"(, "model": {"type": "BPE", "byte_fallback": true, "vocab": {)" << vocab << R"(}, "merges": [)" << merges
+                                          << "]}}";
+    return dir.string();
+}
+
+const std::string kOldSteps = R"("pre_tokenizer": null, "normalizer": {"type": "Sequence", "normalizers": [{"type": "Prepend", "prepend": "▁"}, )"
+                              R"({"type": "Replace", "pattern": {"String": " "}, "content": "▁"}]})";
+const std::string kNewSteps = R"("normalizer": null, "pre_tokenizer": {"type": "Metaspace", "replacement": "▁", "prepend_scheme": "first", "split": false})";
+
+}  // namespace
+
+TEST(Tokenizer, ReadsBothLayoutsOfTokenizerJson) {
+    for (const auto &[merges, steps] : {std::pair{std::string(R"("b c", "a b", "▁ ab", "a bc")"), kOldSteps},
+                                        std::pair{std::string(R"(["b", "c"], ["a", "b"], ["▁", "ab"], ["a", "bc"])"), kNewSteps}}) {
+        const std::string dir = writeTokenizerJson(merges, steps);
+        const auto tokenizer = llama2cpp::Tokenizer::tryLoad(dir, 268);
+        std::filesystem::remove_all(dir);
+        ASSERT_NE(tokenizer, nullptr);
+        // "b c" is merged before "a b", so "abc" is a + bc and not ab + c
+        EXPECT_EQ(encode(*tokenizer, "ab abc", 1, 1), (std::vector<int>{1, 265, 259, 266, 2}));
+        // characters that are not in the vocabulary become bytes, and typed special tokens are plain text
+        EXPECT_EQ(encode(*tokenizer, "\n<s>", 0, 0), (std::vector<int>{259, '\n' + 3, '<' + 3, 's' + 3, '>' + 3}));
+        const std::string text = "ab  abc\n\u00e9";
+        EXPECT_EQ(decodeAll(*tokenizer, encode(*tokenizer, text, 1, 0)), text);
+    }
+}
+
+TEST(Tokenizer, RejectsOtherTokenizerJson) {
+    EXPECT_EQ(llama2cpp::Tokenizer::tryLoad("/nonexistent", 268), nullptr);
+    EXPECT_EQ(llama2cpp::loadHFTokenizer("/nonexistent", 268), nullptr);
+    std::string dir = writeTokenizerJson(R"("a b")", R"("normalizer": null, "pre_tokenizer": null)");
+    EXPECT_EQ(llama2cpp::Tokenizer::tryLoad(dir, 268), nullptr);
+    EXPECT_EXIT(llama2cpp::loadHFTokenizer(dir, 268), ::testing::ExitedWithCode(EXIT_FAILURE), "Pass the model's tokenizer.bin with -z");
+    dir = writeTokenizerJson(R"("a b")", kOldSteps);
+    EXPECT_EXIT(llama2cpp::Tokenizer::tryLoad(dir, 267), ::testing::ExitedWithCode(EXIT_FAILURE), "more tokens than the model");
+    std::filesystem::remove_all(dir);
 }

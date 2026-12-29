@@ -4,13 +4,19 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <iterator>
+#include <limits>
 #include <memory>
 #include <string>
 #include <transformers-lite/core/tensor.hpp>
 #include <transformers-lite/core/types.hpp>
+#include <utility>
 #include <vector>
+
+#include "json_lite.hpp"
 
 // ----------------------------------------------------------------------------
 // The Byte Pair Encoding (BPE) Tokenizer that translates strings <-> tokens
@@ -19,6 +25,27 @@ namespace llama2cpp {
 using namespace transformers_lite;
 static constexpr const size_t BYTE_STR_SIZE = 512;
 static constexpr const int TOKEN_NOT_FOUND = -1;
+
+namespace tokenizer_detail {
+
+inline std::string readFile(const std::string &path) {
+    std::ifstream file(path, std::ios::binary);
+    if (!file) {
+        std::cerr << "Couldn't open " << path << '\n';
+        std::exit(EXIT_FAILURE);
+    }
+    return {std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>()};
+}
+
+// The two tokens of an entry of "merges" in a tokenizer.json, which is either ["a", "b"] or "a b".
+inline std::pair<std::string, std::string> mergePair(const json::Value &merge) {
+    if (merge.isArray()) return {merge[0].asString(), merge[1].asString()};
+    const std::string &both = merge.asString();
+    const size_t space = both.find(' ');
+    return {both.substr(0, space), both.substr(space + 1)};
+}
+
+}  // namespace tokenizer_detail
 
 struct TokenIndex {
     std::string str;
@@ -107,16 +134,20 @@ class Tokenizer : public TokenizerBase {
 
     Tokenizer(const std::string &tokenizer_path, int vocab_size_) : TokenizerBase() { loadTokenizer(tokenizer_path, vocab_size_); }
 
+    // Reads the vocabulary from the tokenizer.json in a HuggingFace model directory, instead of from a tokenizer.bin.
+    // Returns nullptr if there is no tokenizer.json, or one of another kind than Llama 2's.
+    static auto tryLoad(const std::string &hf_dir, int vocab_size) -> std::unique_ptr<Tokenizer> {
+        const std::filesystem::path path = std::filesystem::path(hf_dir) / "tokenizer.json";
+        if (!std::filesystem::exists(path)) return nullptr;
+        const json::Value root = json::parse(tokenizer_detail::readFile(path.string()));
+        if (!isLlama2(root)) return nullptr;
+        return std::unique_ptr<Tokenizer>(new Tokenizer(root, path.string(), vocab_size));
+    }
+
     void loadTokenizer(const std::string &tokenizer_path, int vocab_size_) {
         // i should have written the vocab_size into the tokenizer file... sigh
 
-        m_vocabulary.resize(vocab_size_);
-        Shape shape{static_cast<size_t>(vocab_size_)};
-        vocab_scores.reShape(shape);
-        for (int i = 0; i < 256; i++) {
-            byte_pieces[i * 2] = static_cast<unsigned char>(i);
-            byte_pieces[i * 2 + 1] = '\0';
-        }
+        resize(vocab_size_);
         // read in the file
         std::ifstream file(tokenizer_path, std::ios::binary);
         if (!file) {
@@ -292,6 +323,80 @@ class Tokenizer : public TokenizerBase {
     }
 
    private:
+    Tokenizer(const json::Value &root, const std::string &path, int vocab_size) : TokenizerBase() {
+        resize(vocab_size);
+        for (int i = 0; i < vocab_size; i++) {
+            vocab_scores[i] = -std::numeric_limits<float32_t>::infinity();  // never the result of a merge
+            m_vocabulary.addVocab(i, {'\0'});
+        }
+
+        const json::Value &model = root["model"];
+        const json::Value &vocab = model["vocab"];
+        max_token_length = 0;
+        const auto addPiece = [&](const std::string &token, int64_t id) {
+            if (id < 0 || id >= vocab_size) {
+                std::cerr << path << " has more tokens than the model (" << vocab_size << "), so it belongs to another model" << std::endl;
+                exit(EXIT_FAILURE);
+            }
+            // tokenizer.bin has line breaks around <s> and </s>, so do the same here
+            const std::string piece = id == 1 || id == 2 ? "\n" + token + "\n" : withSpaces(token);
+            Vocabulary::word_t word(piece.begin(), piece.end());
+            word.push_back('\0');
+            m_vocabulary.addVocab(static_cast<int>(id), word);
+            max_token_length = std::max(max_token_length, static_cast<unsigned int>(piece.size()));
+        };
+        for (const auto &[token, id] : vocab.asObject()) addPiece(token, id.asInt());
+        for (const auto &token : root["added_tokens"].asArray()) addPiece(token["content"].asString(), token["id"].asInt());
+
+        // Merges are listed from first to last. encode() merges the pair whose result has the highest score.
+        const auto &merges = model["merges"].asArray();
+        for (size_t rank = 0; rank < merges.size(); ++rank) {
+            const auto [left, right] = tokenizer_detail::mergePair(merges[rank]);
+            float32_t &score = vocab_scores[static_cast<int>(vocab[left + right].asInt())];
+            score = std::max(score, -static_cast<float32_t>(rank));
+        }
+    }
+
+    // encode() and decode() rely on all of this.
+    static bool isLlama2(const json::Value &root) {
+        const json::Value &model = root["model"];
+        if (!model.contains("type") || model["type"].asString() != "BPE") return false;
+        if (!model.contains("byte_fallback") || !model["byte_fallback"].isBool() || !model["byte_fallback"].asBool()) return false;
+
+        const json::Value &vocab = model["vocab"];
+        const auto hasId = [&](const char *token, int64_t id) { return vocab.contains(token) && vocab[token].asInt() == id; };
+        if (!hasId("<s>", 1) || !hasId("</s>", 2) || !hasId("<0x00>", 3) || !hasId("<0xFF>", 258) || !vocab.contains(kSpace)) return false;
+
+        // One space is added before the text, and spaces are written as kSpace. transformers 5 does this in the pre-tokenizer.
+        const json::Value &normalizer = root["normalizer"];
+        const json::Value &pre = root["pre_tokenizer"];
+        if (normalizer.isNull()) {
+            return pre.contains("type") && pre["type"].asString() == "Metaspace" && pre["replacement"].asString() == kSpace && pre.contains("split") &&
+                   !pre["split"].asBool() && pre.contains("prepend_scheme") && pre["prepend_scheme"].asString() != "never";
+        }
+        if (!pre.isNull() || !normalizer.contains("normalizers")) return false;
+        const auto &steps = normalizer["normalizers"].asArray();
+        return steps.size() == 2 && steps[0]["type"].asString() == "Prepend" && steps[0]["prepend"].asString() == kSpace &&
+               steps[1]["type"].asString() == "Replace" && steps[1]["pattern"].contains("String") && steps[1]["pattern"]["String"].asString() == " " &&
+               steps[1]["content"].asString() == kSpace;
+    }
+
+    static std::string withSpaces(std::string token) {
+        for (size_t at = 0; (at = token.find(kSpace, at)) != std::string::npos; ++at) token.replace(at, std::strlen(kSpace), " ");
+        return token;
+    }
+
+    void resize(int vocab_size) {
+        m_vocabulary.resize(vocab_size);
+        vocab_scores.reShape(Shape{static_cast<size_t>(vocab_size)});
+        for (int i = 0; i < 256; i++) {
+            byte_pieces[i * 2] = static_cast<unsigned char>(i);
+            byte_pieces[i * 2 + 1] = '\0';
+        }
+    }
+
+    static constexpr const char *kSpace = "\xE2\x96\x81";  // U+2581, which stands for a space in tokenizer.json
+
     Tensor<CPU, float32_t> vocab_scores;
     Vocabulary m_vocabulary;
     unsigned int max_token_length;
